@@ -126,7 +126,7 @@ celerybeat.pid
 .env
 .venv
 env/
-!dsparse/env/
+!artifact/env/
 venv/
 ENV/
 env.bak/
