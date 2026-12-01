@@ -987,6 +987,9 @@ class Req(ReqDllmMixin):
 
         # For hisparse
         self.hisparse_staging = False
+        self.hisparse_entered_decode = False
+        self.hisparse_host_backed_len = 0
+        self.hisparse_prefill_lock_node = None
 
     @property
     def seqlen(self) -> int:
@@ -1344,6 +1347,10 @@ class Req(ReqDllmMixin):
         self.indexer_topk = None
         self.last_node = None
         self.cache_protected_len = 0
+        self.hisparse_staging = False
+        self.hisparse_entered_decode = False
+        self.hisparse_host_backed_len = 0
+        self.hisparse_prefill_lock_node = None
         self.num_matched_prefix_tokens = 0
         self.swa_uuid_for_lock = None
         self.swa_prefix_lock_released = False

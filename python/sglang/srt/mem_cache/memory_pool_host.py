@@ -1116,6 +1116,37 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         else:
             raise ValueError(f"Unsupported IO backend: {io_backend}")
 
+    def load_to_device_all_layer(
+        self, device_pool, host_indices, device_indices, io_backend="kernel"
+    ):
+        if len(host_indices) == 0:
+            return
+        if io_backend == "kernel" and self.layout == "layer_first":
+            if self.can_use_jit:
+                jit_transfer_hicache_all_layer_mla(
+                    ptr_dst=device_pool.data_ptrs,
+                    indices_dst=device_indices,
+                    ptr_src=self.data_ptrs,
+                    indices_src=host_indices,
+                    cache_dst_stride_bytes=self.token_stride_size,
+                    cache_src_stride_bytes=self.token_stride_size,
+                    element_size=self.kv_cache_dim * self.dtype.itemsize,
+                )
+            else:
+                transfer_kv_all_layer_mla(
+                    src_layers=self.data_ptrs,
+                    dst_layers=device_pool.data_ptrs,
+                    src_indices=host_indices,
+                    dst_indices=device_indices,
+                    item_size=self.token_stride_size,
+                    num_layers=self.layer_num,
+                )
+        else:
+            for layer_id in range(self.layer_num):
+                self.load_to_device_per_layer(
+                    device_pool, host_indices, device_indices, layer_id, io_backend
+                )
+
     def backup_from_device_all_layer(
         self, device_pool, host_indices, device_indices, io_backend
     ):

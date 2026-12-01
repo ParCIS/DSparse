@@ -344,10 +344,39 @@ class HiSparseTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             seq_lens, seq_lens_cpu, last_loc
         )
 
+    def alloc_hisparse_pages(
+        self, logical_indices: torch.Tensor
+    ) -> Optional[torch.Tensor]:
+        """Allocate physical HBM MLA KV pages for existing logical indices and map them."""
+        n = len(logical_indices)
+        if n == 0:
+            return torch.empty((0,), dtype=torch.int64, device=self.device)
+        assert (
+            n % self.page_size == 0
+        ), f"alloc_hisparse_pages requires page-aligned length, got {n} (page_size={self.page_size})"
+        hisparse_indices = self.hisparse_attn_allocator.alloc(n)
+        if hisparse_indices is None:
+            return None
+        hisparse_indices = hisparse_indices.to(torch.int64)
+        self.full_to_hisparse_device_index_mapping[logical_indices] = hisparse_indices
+        return hisparse_indices
+
+    def free_logical(self, free_indices: torch.Tensor):
+        if free_indices.numel() == 0:
+            return
+        self.logical_attn_allocator.free(free_indices)
+        assert (
+            self.logical_attn_allocator.available_size()
+            <= self.logical_attn_allocator.size
+        )
+
     def free_hisparse(self, free_indices: torch.Tensor):
+        if free_indices.numel() == 0:
+            return
         hisparse_indices = self._kvcache._translate_loc_to_hisparse_device(free_indices)
         hisparse_indices = hisparse_indices[hisparse_indices > 0]
-        self.free_hisparse_indices(hisparse_indices)
+        if hisparse_indices.numel() > 0:
+            self.free_hisparse_indices(hisparse_indices)
         self.full_to_hisparse_device_index_mapping[free_indices] = 0
 
     def clear(self):
@@ -359,10 +388,14 @@ class HiSparseTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         self.free_group = []
 
     def free_group_begin(self):
-        return
+        self.is_not_in_free_group = False
+        self.free_group = []
 
     def free_group_end(self):
-        return
+        self.is_not_in_free_group = True
+        if self.free_group:
+            self.free(torch.cat(self.free_group))
+            self.free_group = []
 
     def free(self, free_index: torch.Tensor):
         if free_index.numel() == 0:

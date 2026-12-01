@@ -3489,6 +3489,8 @@ class Scheduler(
             self.cur_batch = None
             self.last_batch = None
             self.tree_cache.reset()
+            if self.enable_hisparse and self.hisparse_coordinator is not None:
+                self.hisparse_coordinator.reset()
             self.req_to_token_pool.clear()
             self.token_to_kv_pool_allocator.clear()
             self.grammar_manager.clear()
@@ -3724,6 +3726,15 @@ class Scheduler(
                 # Then we reuse all existing code to clean up the KV cache allocation.
                 logger.debug(f"Abort running request. {req.rid=}")
                 req.to_finish = FINISH_ABORT()
+
+        if self.enable_hisparse and self.hisparse_coordinator is not None:
+            for act in self.hisparse_coordinator.ack_staging_queue:
+                req = act.req
+                if not req.finished() and (
+                    recv_req.abort_all or req.rid.startswith(recv_req.rid)
+                ):
+                    logger.debug(f"Abort HiSparse staging request. {req.rid=}")
+                    req.to_finish = FINISH_ABORT()
 
     def _pause_engine(self) -> Tuple[List[Req], int]:
         raise NotImplementedError()

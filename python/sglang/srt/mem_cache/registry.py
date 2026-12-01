@@ -88,6 +88,18 @@ def default_radix_cache_factory(ctx: TreeCacheBuildContext) -> BasePrefixCache:
 
         return SWAChunkCache(params)
 
+    if server_args.enable_hisparse and not ctx.disable_radix_cache:
+        from sglang.srt.mem_cache.hisparse_radix_cache import HiSparseRadixCache
+
+        hisparse_coordinator = ctx.tp_worker.model_runner.hisparse_coordinator
+        assert (
+            hisparse_coordinator is not None
+        ), "HiSparseCoordinator must be initialized before HiSparseRadixCache."
+        return HiSparseRadixCache(
+            params=params,
+            hisparse_coordinator=hisparse_coordinator,
+        )
+
     if envs.SGLANG_EXPERIMENTAL_CPP_RADIX_TREE.get():
         # lazy import to avoid JIT overhead
         from sglang.srt.mem_cache.radix_cache_cpp import RadixCacheCpp

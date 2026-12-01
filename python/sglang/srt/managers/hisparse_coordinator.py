@@ -131,6 +131,10 @@ class HiSparseCoordinator:
         self.req_to_host_pool_allocated_len = torch.zeros(
             max_num_req_slots, dtype=torch.int64, device="cpu"
         )
+        self.req_to_host_backed_len = torch.zeros(
+            max_num_req_slots, dtype=torch.int64, device="cpu"
+        )
+        self.radix_cache = None
 
         self.write_staging_stream = device_module.Stream()
         self.decode_backup_stream = device_module.Stream()
@@ -186,6 +190,46 @@ class HiSparseCoordinator:
     def set_decode_producer_stream(self, stream) -> None:
         self.decode_producer_stream = stream
 
+    def attach_radix_cache(self, radix_cache) -> None:
+        self.radix_cache = radix_cache
+
+    def reset(self) -> None:
+        """Reset all coordinator state and host memory pool (called on flush_cache)."""
+        self.write_staging_stream.synchronize()
+        self.decode_backup_stream.synchronize()
+        self.mem_pool_host.clear()
+        self.req_to_device_buffer.zero_()
+        self.req_device_buffer_size.zero_()
+        self.req_to_host_pool.fill_(-1)
+        self.req_to_host_pool_allocated_len.zero_()
+        self.req_to_host_backed_len.zero_()
+        self.req_device_buffer_tokens.fill_(-1)
+        self.req_device_buffer_token_locs.fill_(-1)
+        self.lru_slots[:] = self._lru_init.view(1, 1, -1)
+        self.ack_staging_queue.clear()
+        self._has_pending_backup = False
+        for i in range(len(self._skip_first_backup)):
+            self._skip_first_backup[i] = False
+
+    def clear_req_host_slots(self, req_pool_idx: int) -> None:
+        self.req_to_host_pool[req_pool_idx, :] = -1
+        self.req_to_host_pool_allocated_len[req_pool_idx] = 0
+        self.req_to_host_backed_len[req_pool_idx] = 0
+
+    def _ensure_host_capacity(self, num_tokens: int) -> None:
+        if self.radix_cache is None or num_tokens <= 0:
+            return
+        avail = self.mem_pool_host.available_size()
+        if avail < num_tokens:
+            self.radix_cache.evict_host_and_logical(num_tokens - avail)
+
+    def _ensure_hisparse_hbm_capacity(self, num_tokens: int) -> None:
+        if self.radix_cache is None or num_tokens <= 0:
+            return
+        avail = self.token_to_kv_pool_allocator.hisparse_attn_allocator.available_size()
+        if avail < num_tokens:
+            self.radix_cache.evict_hbm_kv(num_tokens - avail)
+
     def get_token_stats(self) -> HiSparseTokenStats:
         device_allocator = self.token_to_kv_pool_allocator.hisparse_attn_allocator
         device_capacity = device_allocator.size
@@ -209,32 +253,68 @@ class HiSparseCoordinator:
         full_kv_indices = self.req_to_token_pool.req_to_token[
             req.req_pool_idx, : req.fill_len
         ].to(dtype=torch.int64, copy=True)
-        device_indices = (
-            self.mem_pool_device.translate_loc_from_full_to_hisparse_device(
-                full_kv_indices
-            )
-        )
 
-        prefill_len = len(device_indices)
-        host_indices = self.mem_pool_host.alloc_paged_token_slots(
-            self.req_to_host_pool,
-            self.req_to_host_pool_allocated_len,
-            req.req_pool_idx,
-            0,
-            prefill_len,
-        )
+        if self.radix_cache is not None:
+            backed_len = getattr(req, "hisparse_host_backed_len", 0)
+            if backed_len > 0:
+                prefix_host = self.radix_cache.get_prefix_host_indices(req.last_node)
+                assert (
+                    len(prefix_host) >= backed_len
+                ), f"{len(prefix_host)=} < {backed_len=}"
+                self.req_to_host_pool[req.req_pool_idx, :backed_len] = prefix_host[
+                    :backed_len
+                ]
+                self.req_to_host_pool_allocated_len[req.req_pool_idx] = backed_len
+
+            new_len = req.fill_len - backed_len
+            page_end = (
+                (req.fill_len + self.page_size - 1) // self.page_size
+            ) * self.page_size
+            self._ensure_host_capacity(max(0, page_end - backed_len))
+
+            device_indices = (
+                self.mem_pool_device.translate_loc_from_full_to_hisparse_device(
+                    full_kv_indices[backed_len:]
+                )
+            )
+            host_indices = self.mem_pool_host.alloc_paged_token_slots(
+                self.req_to_host_pool,
+                self.req_to_host_pool_allocated_len,
+                req.req_pool_idx,
+                backed_len,
+                new_len,
+            )
+            self.req_to_host_backed_len[req.req_pool_idx] = req.fill_len
+        else:
+            device_indices = (
+                self.mem_pool_device.translate_loc_from_full_to_hisparse_device(
+                    full_kv_indices
+                )
+            )
+            prefill_len = len(device_indices)
+            host_indices = self.mem_pool_host.alloc_paged_token_slots(
+                self.req_to_host_pool,
+                self.req_to_host_pool_allocated_len,
+                req.req_pool_idx,
+                0,
+                prefill_len,
+            )
+            self.req_to_host_backed_len[req.req_pool_idx] = prefill_len
 
         start_event = device_module.Event()
         finish_event = device_module.Event()
         start_event.record()
         with device_module.stream(self.write_staging_stream):
             start_event.wait(self.write_staging_stream)
-            self.mem_pool_host.backup_from_device_all_layer(
-                self.mem_pool_device,
-                host_indices,
-                device_indices,
-                io_backend="kernel",
-            )
+            if self.decode_producer_stream is not None:
+                self.write_staging_stream.wait_stream(self.decode_producer_stream)
+            if len(device_indices) > 0:
+                self.mem_pool_host.backup_from_device_all_layer(
+                    self.mem_pool_device,
+                    host_indices,
+                    device_indices,
+                    io_backend="kernel",
+                )
             finish_event.record()
             if host_indices.is_cuda:
                 host_indices.record_stream(self.write_staging_stream)
@@ -343,6 +423,59 @@ class HiSparseCoordinator:
             buffer_indices[:alloc_size]
         )
 
+    def alloc_device_buffer_for_radix(self, req: Req) -> None:
+        """Allocate an isolated decode device buffer (decoupled from RadixCache HBM pages)."""
+        allocated_len = req.kv_allocated_len
+        page_size = self.mem_pool_device.page_size
+        alloc_size = min(
+            ((allocated_len + page_size - 1) // page_size) * page_size,
+            self.device_buffer_size,
+        )
+        if alloc_size == self.device_buffer_size:
+            alloc_size = self.padded_buffer_size
+
+        self._ensure_hisparse_hbm_capacity(alloc_size)
+        buffer_indices = self.token_to_kv_pool_allocator.hisparse_attn_allocator.alloc(
+            alloc_size
+        )
+        if buffer_indices is None:
+            logger.error(
+                "HiSparse: alloc_device_buffer_for_radix failed for req %s "
+                "(allocated_len=%d, alloc_size=%d)",
+                req.rid,
+                allocated_len,
+                alloc_size,
+            )
+            raise RuntimeError("HiSparse alloc_device_buffer_for_radix returned None")
+
+        buffer_indices = buffer_indices.to(torch.int32)
+        self.req_to_device_buffer[req.req_pool_idx, :alloc_size] = buffer_indices
+        self.req_device_buffer_size[req.req_pool_idx] = alloc_size
+        self.req_device_buffer_token_locs[:, req.req_pool_idx, :alloc_size] = (
+            buffer_indices[:alloc_size]
+        )
+
+        if allocated_len <= self.device_buffer_size:
+            # Short sequence fast path: preload all tokens from host pool into buffer.
+            host_indices = self.req_to_host_pool[req.req_pool_idx, :allocated_len]
+            device_locs = self.req_to_device_buffer[req.req_pool_idx, :allocated_len]
+            self.mem_pool_host.load_to_device_all_layer(
+                self.mem_pool_device,
+                host_indices,
+                device_locs,
+                io_backend="kernel",
+            )
+            if self.decode_producer_stream is not None:
+                self.decode_producer_stream.wait_stream(device_module.current_stream())
+            self.req_device_buffer_tokens[
+                :, req.req_pool_idx, : self.device_buffer_size
+            ] = self._device_buffer_arange_i32
+        else:
+            # Long sequence: mark slots empty so swap-in kernel loads top-k on demand.
+            self.req_device_buffer_tokens[
+                :, req.req_pool_idx, : self.device_buffer_size
+            ] = -1
+
     def _grow_device_buffers(
         self,
         seq_lens: torch.Tensor,
@@ -386,6 +519,7 @@ class HiSparseCoordinator:
                 total_grow += grow_size
 
             if total_grow > 0:
+                self._ensure_hisparse_hbm_capacity(total_grow)
                 all_new_indices = (
                     self.token_to_kv_pool_allocator.hisparse_attn_allocator.alloc(
                         total_grow
@@ -441,7 +575,12 @@ class HiSparseCoordinator:
         while finish_count > 0:
             _, _, req = self.ack_staging_queue.pop(0)
             # prepare device buffer and update req
-            self.alloc_device_buffer(req)
+            if self.radix_cache is not None:
+                self.radix_cache.cache_staged_req(req)
+                self.alloc_device_buffer_for_radix(req)
+                req.hisparse_entered_decode = True
+            else:
+                self.alloc_device_buffer(req)
             self._skip_first_backup[req.req_pool_idx] = True
             req.hisparse_staging = False
             finish_count -= 1
@@ -563,12 +702,18 @@ class HiSparseCoordinator:
         for i in backup_indices:
             req_idx = int(req_pool_indices_cpu[i])
             start_pos = (int(seq_lens_cpu[i]) - 1) // self.compress_ratio - 1
+            alloc_len = int(self.req_to_host_pool_allocated_len[req_idx])
+            if start_pos + 1 > alloc_len:
+                self._ensure_host_capacity(self.page_size)
             host_locs = self.mem_pool_host.alloc_paged_token_slots(
                 self.req_to_host_pool,
                 self.req_to_host_pool_allocated_len,
                 req_idx,
                 start_pos,
                 1,
+            )
+            self.req_to_host_backed_len[req_idx] = max(
+                int(self.req_to_host_backed_len[req_idx]), start_pos + 1
             )
             host_locs_list.append(host_locs)
         host_locs = torch.cat(host_locs_list)
@@ -707,6 +852,24 @@ class HiSparseCoordinator:
         # Wait for any in-flight staging DMA to complete before freeing
         self.write_staging_stream.synchronize()
 
+        if self.radix_cache is not None:
+            # RadixCache owns cached prefix host slots and will free uncached
+            # logical + HBM slots via cache_finished_req(is_insert=False).
+            # Here we only free the newly allocated host pages for this request.
+            backed_len = getattr(req, "hisparse_host_backed_len", 0)
+            host_alloc_len = int(self.req_to_host_pool_allocated_len[req.req_pool_idx])
+            if host_alloc_len > backed_len:
+                new_host = self.req_to_host_pool[
+                    req.req_pool_idx, backed_len:host_alloc_len
+                ]
+                new_host = new_host[new_host >= 0]
+                if new_host.numel() > 0:
+                    self.mem_pool_host.free(new_host)
+            self.clear_req_host_slots(req.req_pool_idx)
+            self._skip_first_backup[req.req_pool_idx] = False
+            req.hisparse_staging = False
+            return
+
         prefill_len = req.fill_len
         allocated_locs = self.req_to_token_pool.req_to_token[
             req.req_pool_idx, :prefill_len
@@ -721,14 +884,56 @@ class HiSparseCoordinator:
         )
         if host_indices.numel() > 0:
             self.mem_pool_host.free(host_indices)
-        self.req_to_host_pool[req.req_pool_idx, :] = -1
-        self.req_to_host_pool_allocated_len[req.req_pool_idx] = 0
+        self.clear_req_host_slots(req.req_pool_idx)
         self._skip_first_backup[req.req_pool_idx] = False
         req.hisparse_staging = False
+
+    def _release_decode_device_buffer_for_radix(self, req: Req) -> None:
+        """Free a decoding request's isolated HBM buffer and uncached mappings,
+        leaving req_to_host_pool intact for HiSparseRadixCache.cache_finished_req()."""
+        idx = req.req_pool_idx
+        current_cap = int(self.req_device_buffer_size[idx])
+        if current_cap > 0:
+            side_buf_hi = self.req_to_device_buffer[idx, :current_cap]
+            all_hi = torch.unique(side_buf_hi[side_buf_hi > 0])
+            if all_hi.numel() > 0:
+                self.token_to_kv_pool_allocator.free_hisparse_indices(all_hi)
+
+        # Only clear uncached decode suffix mapping entries so HBM-resident
+        # radix tree prefix nodes stay untouched.
+        protected_len = getattr(req, "cache_protected_len", 0)
+        allocated_len = req.kv_allocated_len
+        if allocated_len > protected_len:
+            uncached_locs = self.req_to_token_pool.req_to_token[
+                idx, protected_len:allocated_len
+            ]
+            compressed_locs = self.mem_pool_device.translate_loc_from_full_to_compressed(
+                uncached_locs
+            )
+            self.mem_pool_device.full_to_hisparse_device_index_mapping[
+                compressed_locs
+            ] = 0
+
+        self.req_device_buffer_tokens[:, idx, :] = -1
+        self.req_device_buffer_token_locs[:, idx, :] = -1
+        self.req_to_device_buffer[idx, :] = 0
+        self.req_device_buffer_size[idx] = 0
+        self.lru_slots[:, idx, :].copy_(self._lru_init)
+        self._skip_first_backup[idx] = False
 
     def retract_req(self, req: Req) -> None:
         if req.hisparse_staging:
             self.abort_staging_request(req)
+        elif self.radix_cache is not None:
+            if getattr(req, "hisparse_entered_decode", False):
+                if self.decode_producer_stream is not None:
+                    device_module.current_stream().wait_stream(
+                        self.decode_producer_stream
+                    )
+                self.wait_for_pending_backup()
+                self._release_decode_device_buffer_for_radix(req)
+            # Uncached logical + host slots and tree locks are released by
+            # release_kv_cache(req, tree_cache, is_insert=False) right after.
         else:
             self.request_finished(req)
 
@@ -737,6 +942,44 @@ class HiSparseCoordinator:
         if self.decode_producer_stream is not None:
             device_module.current_stream().wait_stream(self.decode_producer_stream)
         self.wait_for_pending_backup()
+
+        if self.radix_cache is not None:
+            idx = req.req_pool_idx
+            committed_len = req.kv_committed_len
+            backed = int(self.req_to_host_backed_len[idx])
+            current_cap = int(self.req_device_buffer_size[idx])
+            # Flush the final decode token(s) not yet backed up to host so
+            # HiSparseRadixCache can cache the full output sequence.
+            if current_cap > 0 and backed < committed_len:
+                num_new = committed_len - backed
+                page_end = (
+                    (committed_len + self.page_size - 1) // self.page_size
+                ) * self.page_size
+                alloc_len = int(self.req_to_host_pool_allocated_len[idx])
+                if page_end > alloc_len:
+                    self._ensure_host_capacity(page_end - alloc_len)
+                host_locs = self.mem_pool_host.alloc_paged_token_slots(
+                    self.req_to_host_pool,
+                    self.req_to_host_pool_allocated_len,
+                    idx,
+                    backed,
+                    num_new,
+                )
+                positions = torch.arange(
+                    backed, committed_len, dtype=torch.int64, device=self.device
+                )
+                slots = positions.clamp(max=self.device_buffer_size)
+                device_locs = self.req_to_device_buffer[idx, slots]
+                self.mem_pool_host.backup_from_device_all_layer(
+                    self.mem_pool_device,
+                    host_locs,
+                    device_locs,
+                    io_backend="kernel",
+                )
+                self.req_to_host_backed_len[idx] = committed_len
+
+            self._release_decode_device_buffer_for_radix(req)
+            return
 
         # Use kv_allocated_len (not seqlen): under speculative decoding the
         # allocator can over-allocate beyond the committed seqlen, and those
@@ -775,8 +1018,7 @@ class HiSparseCoordinator:
         self.req_device_buffer_token_locs[:, req.req_pool_idx, :] = -1
         self.req_to_device_buffer[req.req_pool_idx, :] = 0
         self.req_device_buffer_size[req.req_pool_idx] = 0
-        self.req_to_host_pool[req.req_pool_idx, :] = -1
-        self.req_to_host_pool_allocated_len[req.req_pool_idx] = 0
+        self.clear_req_host_slots(req.req_pool_idx)
         self.lru_slots[:, req.req_pool_idx, :].copy_(self._lru_init)
         self._skip_first_backup[req.req_pool_idx] = False
 

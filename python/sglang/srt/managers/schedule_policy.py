@@ -484,8 +484,18 @@ class PrefillAdder:
             (SWATokenToKVPoolAllocator, DeepSeekV4HiSparseTokenToKVPoolAllocator),
         )
         self.is_hybrid_ssm_cache = self.tree_cache.supports_mamba()
+        self.is_hisparse_radix = hasattr(self.tree_cache, "hbm_evictable_size")
 
         self.rem_swa_token_offset = 0
+        self.rem_hisparse_token_offset = num_mixed_decode_tokens
+        if self.is_hisparse_radix and running_batch is not None:
+            coord = self.tree_cache.hisparse_coordinator
+            for r in running_batch.reqs:
+                if r.req_pool_idx is not None:
+                    cur_cap = int(coord.req_device_buffer_size[r.req_pool_idx])
+                    self.rem_hisparse_token_offset += max(
+                        0, coord.padded_buffer_size - cur_cap
+                    )
 
         self.priority_scheduling_preemption_threshold = (
             priority_scheduling_preemption_threshold
@@ -527,12 +537,28 @@ class PrefillAdder:
                 self.token_to_kv_pool_allocator.available_size()
                 + self.tree_cache.full_evictable_size()
             )
+        elif self.is_hisparse_radix:
+            logical_and_host_avail = min(
+                self.token_to_kv_pool_allocator.logical_attn_allocator.available_size(),
+                self.tree_cache.mem_pool_host.available_size(),
+            )
+            available_and_evictable = (
+                logical_and_host_avail + self.tree_cache.evictable_size()
+            )
         else:
             available_and_evictable = (
                 self.token_to_kv_pool_allocator.available_size()
                 + self.tree_cache.evictable_size()
             )
         return available_and_evictable - self.rem_total_token_offset
+
+    @property
+    def rem_hisparse_tokens(self):
+        return (
+            self.token_to_kv_pool_allocator.hisparse_attn_allocator.available_size()
+            + self.tree_cache.hbm_evictable_size()
+            - self.rem_hisparse_token_offset
+        )
 
     @property
     def rem_swa_tokens(self):
@@ -553,6 +579,14 @@ class PrefillAdder:
             available_and_evictable = (
                 self.token_to_kv_pool_allocator.available_size()
                 + self.tree_cache.full_evictable_size()
+            )
+        elif self.is_hisparse_radix:
+            logical_and_host_avail = min(
+                self.token_to_kv_pool_allocator.logical_attn_allocator.available_size(),
+                self.tree_cache.mem_pool_host.available_size(),
+            )
+            available_and_evictable = (
+                logical_and_host_avail + self.tree_cache.evictable_size()
             )
         else:
             available_and_evictable = (
@@ -591,6 +625,8 @@ class PrefillAdder:
         no_token = self.rem_total_tokens <= 0 or self.cur_rem_tokens <= 0
         if not no_token and self.is_hybrid_swa:
             no_token = self.rem_swa_tokens <= 0
+        if not no_token and self.is_hisparse_radix:
+            no_token = self.rem_hisparse_tokens <= 0
         if no_token:
             return AddReqResult.NO_TOKEN
 
@@ -624,6 +660,8 @@ class PrefillAdder:
 
         if self.is_hybrid_swa:
             self.rem_swa_token_offset += self._swa_budget_for_req(extend_input_len)
+        if self.is_hisparse_radix:
+            self.rem_hisparse_token_offset += extend_input_len + page_overhead
 
         if self.dllm_config is not None:
             self.rem_dllm_tokens -= extend_input_len
@@ -670,6 +708,8 @@ class PrefillAdder:
         result = self.tree_cache.inc_lock_ref(req.last_node)
         if self.is_hybrid_swa:
             req.swa_uuid_for_lock = result.swa_uuid_for_lock
+        if self.is_hisparse_radix:
+            self.tree_cache.ensure_prefix_hbm_resident(req)
 
     def add_dllm_staging_req(self, req: Req):
         assert self.dllm_config is not None
@@ -712,10 +752,14 @@ class PrefillAdder:
                 _rem_tokens = min(
                     _rem_tokens, int(self.rem_swa_tokens) - self.page_size
                 )
+            if self.is_hisparse_radix:
+                _rem_tokens = min(
+                    _rem_tokens, int(self.rem_hisparse_tokens) - self.page_size
+                )
             # The chunked_req must be added to the list; otherwise, it will cause a memory leak.
             # Therefore, in certain cases where _rem_tokens <= 0, it should be replaced with rem_chunk_tokens.
             if _rem_tokens <= 0:
-                if self.is_hybrid_swa:
+                if self.is_hybrid_swa or self.is_hisparse_radix:
                     return req
                 _rem_tokens = self.rem_chunk_tokens
 
@@ -904,6 +948,16 @@ class PrefillAdder:
                 req.extend_input_len, swa_host_hit_length=req.swa_host_hit_length
             )
             if swa_needed >= self.rem_swa_tokens:
+                return AddReqResult.NO_TOKEN
+
+        if self.is_hisparse_radix:
+            hbm_needed = (
+                self.tree_cache.get_hbm_lock_delta(req.last_node)
+                + self.tree_cache.get_hbm_miss_len(req.last_node)
+                + self.ceil_paged_tokens(req.extend_input_len)
+                + self.page_size
+            )
+            if hbm_needed > self.rem_hisparse_tokens:
                 return AddReqResult.NO_TOKEN
 
         if (
