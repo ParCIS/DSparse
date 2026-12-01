@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
@@ -869,6 +870,13 @@ class Indexer(MultiPlatformOp):
             assert logits.shape[0] == len(seq_lens_expanded)
             assert logits.shape[1] == k_offset
 
+            if os.getenv("TOPK_TRACE_DIR"):
+                from sglang.srt.layers.attention.dsa.topk_trace_probe import (
+                    record_prefill_chunk,
+                )
+
+                record_prefill_chunk(layer_id, logits, ks, ke, self.index_topk)
+
             raw_topk_result = metadata.topk_transform(logits, self.index_topk, ks=ks)
             topk_result[:q_offset] = raw_topk_result
             return topk_result
@@ -918,6 +926,15 @@ class Indexer(MultiPlatformOp):
                     )
 
             lengths_chunk = seq_lens_expanded[start:end]
+
+            if os.getenv("TOPK_TRACE_DIR"):
+                from sglang.srt.layers.attention.dsa.topk_trace_probe import (
+                    record_prefill_chunk,
+                )
+
+                record_prefill_chunk(
+                    layer_id, logits_chunk, ks[start:end], ke[start:end], self.index_topk
+                )
 
             # RAGGED: use global offset; PAGED: construct local cu_seqlens_q per chunk
             if global_topk_offset is not None:
@@ -1319,6 +1336,24 @@ class Indexer(MultiPlatformOp):
         )
 
     def forward_cuda(
+        self,
+        x: torch.Tensor,
+        q_lora: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        layer_id: int,
+        return_indices: bool = True,
+    ) -> Optional[torch.Tensor]:
+        if os.getenv("DSPARSE_PROFILE_INDEXER", "0") == "1":
+            with torch.profiler.record_function("DSA_INDEXER_FORWARD"):
+                return self._forward_cuda_impl(
+                    x, q_lora, positions, forward_batch, layer_id, return_indices
+                )
+        return self._forward_cuda_impl(
+            x, q_lora, positions, forward_batch, layer_id, return_indices
+        )
+
+    def _forward_cuda_impl(
         self,
         x: torch.Tensor,
         q_lora: torch.Tensor,
