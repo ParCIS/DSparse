@@ -66,8 +66,9 @@ def _load_architecture_specific_ops():
         ops_subdir = "sm100"
         variant_name = f"SM{compute_capability} (precise math for compatibility)"
     else:
-        ops_subdir = "sm100"
-        variant_name = "CPU/No GPU detected (using precise math)"
+        # A Hopper-only wheel remains importable for CPU-side startup checks.
+        ops_subdir = "sm100" if (sgl_kernel_dir / "sm100").is_dir() else "sm90"
+        variant_name = "CPU/No GPU detected (using installed variant)"
 
     # Look for the compiled module with any valid extension
     import glob

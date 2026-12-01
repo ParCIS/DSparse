@@ -1121,23 +1121,31 @@ class DeepseekV2AttentionMLA(nn.Module):
 
         self.use_nsa = is_deepseek_nsa(config)
         if self.use_nsa:
-            self.indexer = Indexer(
-                hidden_size=hidden_size,
-                index_n_heads=get_nsa_index_n_heads(config),
-                index_head_dim=get_nsa_index_head_dim(config),
-                rope_head_dim=qk_rope_head_dim,
-                index_topk=get_nsa_index_topk(config),
-                q_lora_rank=q_lora_rank,
-                max_position_embeddings=max_position_embeddings,
-                rope_theta=rope_theta,
-                scale_fmt="ue8m0",
-                block_size=128,
-                rope_scaling=rope_scaling,
-                prefix=add_prefix("indexer", prefix),
-                quant_config=quant_config,
-                layer_id=layer_id,
-                alt_stream=alt_stream,
-            )
+            owners = getattr(config, "echo_indexer_owners", None)
+            if owners is not None and owners[layer_id] != layer_id:
+                from sglang.srt.layers.attention.nsa.glm_indexer import SharedNSAIndexer
+
+                self.indexer = SharedNSAIndexer(owners[layer_id])
+            else:
+                self.indexer = Indexer(
+                    hidden_size=hidden_size,
+                    index_n_heads=get_nsa_index_n_heads(config),
+                    index_head_dim=get_nsa_index_head_dim(config),
+                    rope_head_dim=qk_rope_head_dim,
+                    index_topk=get_nsa_index_topk(config),
+                    q_lora_rank=q_lora_rank,
+                    max_position_embeddings=max_position_embeddings,
+                    rope_theta=rope_theta,
+                    scale_fmt="ue8m0",
+                    block_size=128,
+                    rope_scaling=rope_scaling,
+                    prefix=add_prefix("indexer", prefix),
+                    quant_config=quant_config,
+                    layer_id=layer_id,
+                    alt_stream=alt_stream,
+                    is_neox_style=not getattr(config, "indexer_rope_interleave", False),
+                    share_topk=hasattr(config, "echo_indexer_owners"),
+                )
 
         self.kv_b_proj = ColumnParallelLinear(
             self.kv_lora_rank,
@@ -3288,6 +3296,16 @@ class DeepseekV2ForCausalLM(nn.Module):
             params_dict = dict(self.named_parameters())
             weight_names = []
             for name, loaded_weight in weights:
+                if hasattr(self.config, "echo_source_quantization_config") and len(futures) >= 64:
+                    # Repacked CPU tensors own storage (unlike checkpoint mmap
+                    # views). Bound outstanding copies to avoid retaining a
+                    # second full checkpoint per TP rank in host memory.
+                    done, pending = concurrent.futures.wait(
+                        futures, return_when=concurrent.futures.FIRST_COMPLETED
+                    )
+                    for completed in done:
+                        completed.result()
+                    futures = list(pending)
                 layer_id = get_layer_id(name)
                 if (
                     layer_id is not None
@@ -3388,7 +3406,7 @@ class DeepseekV2ForCausalLM(nn.Module):
                         # Skip loading norm if not last rank in pipeline parallelism
                         if ".norm." in name and not self.pp_group.is_last_rank:
                             continue
-                        if fuse_qkv_a_proj and (
+                        if fuse_qkv_a_proj and ".fused_qkv_a_proj_with_mqa." not in name and (
                             "q_a_proj" in name or "kv_a_proj_with_mqa" in name
                         ):
                             cached_a_proj[name] = loaded_weight
@@ -3419,6 +3437,10 @@ class DeepseekV2ForCausalLM(nn.Module):
                                     or self.quant_config.get_name() == "moe_wna16"
                                 ) and not isinstance(attn_quant_method, UnquantizedLinearMethod):
                                     cat_dim = 1
+                                if getattr(self.config, "model_type", None) == "glm_moe_dsa":
+                                    # BF16 projections stay [out, in]; only AWQ packed
+                                    # tensors/scales use the transposed [in, out] layout.
+                                    cat_dim = 1 if name.rsplit(".", 1)[-1] in {"qweight", "qzeros", "scales"} else 0
                                 fused_weight = torch.cat(
                                     [q_a_proj_weight, kv_a_proj_weight], dim=cat_dim
                                 )

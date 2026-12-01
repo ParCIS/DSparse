@@ -353,11 +353,11 @@ class RadixCache(BasePrefixCache):
             page_aligned_len + 1 if self.is_eagle else page_aligned_len
         )
 
-        old_prefix_len = len(req.prefix_indices)
-        if self.is_eagle and old_prefix_len > req.last_matched_prefix_len:
-            # In EAGLE chunked prefill case, the prefix_indices included one unmatched token (kv_indices[actual_kv_len:])
-            # Here we -1 to make sure the kv of the unmatched token can be freed correctly to avoid memory leak
-            old_prefix_len -= 1
+        # Use last_matched_prefix_len (page-aligned tree-protected prefix length)
+        # instead of len(req.prefix_indices) so unaligned partial-page tails in
+        # chunked prefill are properly freed and overwritten in req_to_token_pool
+        # when a concurrent request inserts the shared prefix first.
+        old_prefix_len = req.last_matched_prefix_len
 
         # Radix Cache takes one ref in memory pool
         if is_insert:
@@ -410,11 +410,11 @@ class RadixCache(BasePrefixCache):
         )
         page_aligned_token_ids = token_ids[:page_aligned_token_len]
 
-        old_prefix_len = len(req.prefix_indices)
-        if self.is_eagle and old_prefix_len > req.last_matched_prefix_len:
-            # In EAGLE chunked prefill case, the prefix_indices included one unmatched token (kv_indices[actual_kv_len:])
-            # Here we -1 to make sure the kv of the unmatched token can be freed correctly to avoid memory leak
-            old_prefix_len -= 1
+        # Use last_matched_prefix_len (page-aligned tree-protected prefix length)
+        # instead of len(req.prefix_indices) so unaligned partial-page tails in
+        # chunked prefill are properly freed and overwritten in req_to_token_pool
+        # when a concurrent request inserts the shared prefix first.
+        old_prefix_len = req.last_matched_prefix_len
 
         # Radix Cache takes one ref in memory pool
         new_prefix_len = self.insert(

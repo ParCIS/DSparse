@@ -194,6 +194,10 @@ class MoeWNA16Config(QuantizationConfig):
         from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 
         if is_layer_skipped_quant(prefix, self.modules_to_not_convert):
+            if isinstance(layer, FusedMoE):
+                from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
+
+                return UnquantizedFusedMoEMethod()
             return UnquantizedLinearMethod()
         elif isinstance(layer, LinearBase):
 
@@ -447,6 +451,17 @@ class MoeWNA16Method(FusedMoEMethodBase):
 
             device = get_tp_group().device
             tp_rank = get_tensor_model_parallel_rank()
+            if getattr(loaded_weight, "_echo_native_moe", False):
+                from sglang.srt.layers.quantization.glm_int4_packing import native_expert_shard
+                if layer.group_size_div_factor != 1:
+                    raise ValueError("Native GLM loader requires unchanged quantization group size")
+                target = param.data[expert_id]
+                source = native_expert_shard(loaded_weight, target.shape, shard_id, tp_rank, layer.moe_tp_size)
+                if shard_id in ("w1", "w3"):
+                    half = target.shape[0] // 2
+                    target = target[:half] if shard_id == "w1" else target[half:]
+                target.copy_(source)
+                return
             loaded_weight = loaded_weight.to(device)
             shard_size = layer.intermediate_size_per_partition
 

@@ -567,8 +567,11 @@ __global__ void Marlin(
       if (mul_topk_weights) {
 #pragma unroll
         for (int i = 0; i < 4; i++) {
-          sh_block_topk_weights[tid4 * 4 + i] =
-              Dtype::num2num2(Dtype::float2num(topk_weights_ptr[sh_block_sorted_ids[tid4 * 4 + i]]));
+          int idx = sh_block_sorted_ids[tid4 * 4 + i];
+          if (tid4 * 4 + i < block_num_valid_tokens && idx >= 0 && idx < prob_m * top_k) {
+            sh_block_topk_weights[tid4 * 4 + i] =
+                Dtype::num2num2(Dtype::float2num(topk_weights_ptr[idx]));
+          }
         }
       }
     }

@@ -213,3 +213,20 @@ class OpenAIServingBase(ABC):
                 if label in self.allowed_custom_labels
             }
         return custom_labels
+
+    def extract_data_parallel_rank(self, raw_request) -> Optional[int]:
+        if raw_request is None:
+            return None
+        rank_str = raw_request.headers.get("X-Data-Parallel-Rank")
+        if rank_str is None:
+            return None
+        try:
+            rank = int(rank_str)
+        except ValueError:
+            raise ValueError(f"Invalid X-Data-Parallel-Rank header: {rank_str!r}")
+        dp_size = getattr(self.tokenizer_manager.server_args, "dp_size", 1)
+        if rank < 0 or rank >= dp_size:
+            raise ValueError(
+                f"X-Data-Parallel-Rank {rank} out of range [0, {dp_size})"
+            )
+        return rank

@@ -320,6 +320,13 @@ def marlin_moe_permute_scales(
     group_size: int,
 ):
     num_experts = s.shape[0]
+    if group_size < size_k and group_size != -1:
+        scale_perm, _ = get_scale_perms()
+        return (
+            s.reshape((num_experts, -1, len(scale_perm)))[:, :, scale_perm]
+            .reshape((num_experts, s.shape[1], size_n))
+            .contiguous()
+        )
     output = torch.empty(
         (num_experts, s.shape[1], s.shape[2]),
         device=s.device,
@@ -382,14 +389,10 @@ def moe_awq_to_marlin_zero_points(
     q_zp_packed: torch.Tensor, size_k: int, size_n: int, num_bits: int
 ):
     num_experts = q_zp_packed.shape[0]
-    output = torch.empty(
-        (num_experts, q_zp_packed.shape[1], q_zp_packed.shape[2]),
-        device=q_zp_packed.device,
-        dtype=q_zp_packed.dtype,
-    )
-    for e in range(num_experts):
-        output[e] = awq_to_marlin_zero_points(q_zp_packed[e], size_k, size_n, num_bits)
-    return output
+    flat = q_zp_packed.reshape(num_experts * size_k, q_zp_packed.shape[2]).contiguous()
+    return awq_to_marlin_zero_points(
+        flat, num_experts * size_k, size_n, num_bits
+    ).reshape(num_experts, size_k, q_zp_packed.shape[2]).contiguous()
 
 
 def maybe_warn_marlin_atomic_add(device, dtype):

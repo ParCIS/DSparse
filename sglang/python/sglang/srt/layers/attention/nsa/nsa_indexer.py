@@ -4,6 +4,7 @@ import os
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
+from sglang.srt.mem_cache.fp8_kv import transport_view
 import torch
 import torch.nn.functional as F
 from einops import rearrange
@@ -40,7 +41,7 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.memory_pool_host import NSATokenToKVPoolHost
 
 DUAL_STREAM_TOKEN_THRESHOLD = 1024 if is_cuda() else 0
-MAX_DECODE_BS = 64
+MAX_DECODE_BS = 256
 
 NSA_FUSE_LOGITS_RECALL_EXTEND = get_bool_env_var(
     "SGLANG_NSA_FUSE_LOGITS_RECALL_EXTEND", "false"
@@ -126,7 +127,10 @@ class BaseIndexerMetadata(ABC):
 
 def rotate_activation(x: torch.Tensor) -> torch.Tensor:
     assert x.dtype == torch.bfloat16
-    from fast_hadamard_transform import hadamard_transform
+    try:
+        from fast_hadamard_transform import hadamard_transform
+    except ImportError:
+        from sgl_kernel.hadamard import hadamard_transform
 
     hidden_size = x.size(-1)
     assert (
@@ -171,6 +175,8 @@ class Indexer(CustomOp):
         prefix: str = "",
         quant_config: Optional[QuantizationConfig] = None,
         alt_stream: Optional[torch.cuda.Stream] = None,
+        is_neox_style: bool = True,
+        share_topk: bool = False,
     ):
         super().__init__()
         self.hidden_size = hidden_size
@@ -181,6 +187,7 @@ class Indexer(CustomOp):
         self.q_lora_rank = q_lora_rank
         self.layer_id = layer_id
         self.alt_stream = alt_stream
+        self.share_topk = share_topk
         if is_cuda():
             self.sm_count = deep_gemm.get_num_sms()
             self.half_device_sm_count = align(self.sm_count // 2, 8)
@@ -214,7 +221,7 @@ class Indexer(CustomOp):
             max_position=max_position_embeddings,
             base=rope_theta,  # type: ignore
             rope_scaling=rope_scaling,
-            is_neox_style=True,
+            is_neox_style=is_neox_style,
             device=get_global_server_args().device,
         )
         self.block_size = block_size
@@ -398,10 +405,10 @@ class Indexer(CustomOp):
                 max_seq_len,
                 # kv data
                 page_table_1,
-                device_pool_buf,
-                host_pool_buf,
+                transport_view(device_pool_buf),
+                transport_view(host_pool_buf),
                 prefetch_host_loc,
-                prefetch_kv_buf,
+                transport_view(prefetch_kv_buf),
                 host_token_to_device,
                 query_recall_counter,
                 self.decode_topk_logits[:q_len],
@@ -478,8 +485,61 @@ class Indexer(CustomOp):
             forward_batch.seq_lens_cpu is not None
             and forward_batch.extend_seq_lens_cpu is not None
         )
-        if forward_batch.token_to_kv_pool.device == "cpu" and NSA_FUSE_LOGITS_RECALL_EXTEND:
+        use_fused_extend = (
+            forward_batch.token_to_kv_pool.device == "cpu"
+            and NSA_FUSE_LOGITS_RECALL_EXTEND
+        )
+        if use_fused_extend:
             assert forward_batch.batch_size <= self.extend_logits_offsets.size(0)
+
+        # ECHO's fast_topk_transform_fused does not accept per-row `row_starts=ks`,
+        # so multi-sequence unfused prefill must score and select each sequence with
+        # local ks=0 (which also avoids reading uninitialized [0:ks) columns and
+        # reduces peak logits VRAM for multi-sequence long-context batches).
+        if forward_batch.batch_size > 1 and not use_fused_extend:
+            from sgl_kernel import fast_topk_transform_fused, fast_topk_v2
+            from sglang.srt.layers.attention.nsa_backend import NSA_FUSE_TOPK
+
+            seq_lens_expanded = metadata.get_seqlens_expanded()
+            topk_chunks = []
+            q_offset = 0
+            for i in range(forward_batch.batch_size):
+                seq_len = int(forward_batch.seq_lens_cpu[i])
+                ext_len = int(extend_seq_lens_cpu[i])
+                if ext_len == 0:
+                    continue
+                k_fp8_i = forward_batch.token_to_kv_pool.get_index_k_continuous(
+                    layer_id, seq_len, block_tables[i]
+                ).view(torch.float8_e4m3fn)
+                k_scale_i = forward_batch.token_to_kv_pool.get_index_k_scale_continuous(
+                    layer_id, seq_len, block_tables[i]
+                ).view(torch.float32).squeeze(-1)
+                q_i = q_fp8[q_offset : q_offset + ext_len]
+                w_i = weights[q_offset : q_offset + ext_len]
+                seqlens_i = seq_lens_expanded[q_offset : q_offset + ext_len]
+                ks_i = torch.zeros((ext_len,), dtype=torch.int32, device="cuda")
+                logits_i = deep_gemm.fp8_mqa_logits(
+                    q_i,
+                    (k_fp8_i, k_scale_i),
+                    w_i,
+                    ks_i,
+                    seqlens_i,
+                    clean_logits=False,
+                )
+                if NSA_FUSE_TOPK:
+                    cu_q_i = torch.tensor([0, ext_len], dtype=torch.int32, device="cuda")
+                    topk_i = fast_topk_transform_fused(
+                        score=logits_i,
+                        lengths=seqlens_i,
+                        page_table_size_1=page_table_1[i : i + 1],
+                        cu_seqlens_q=cu_q_i,
+                        topk=self.index_topk,
+                    )
+                else:
+                    topk_i = fast_topk_v2(logits_i, seqlens_i, self.index_topk)
+                topk_chunks.append(topk_i)
+                q_offset += ext_len
+            return torch.cat(topk_chunks, dim=0)
 
         for i in range(forward_batch.batch_size):
             seq_len = forward_batch.seq_lens_cpu[i]
@@ -498,9 +558,14 @@ class Indexer(CustomOp):
             k_fp8_list.append(k_fp8)
             k_scale_list.append(k_scale)
             ks_list.append(ks)
-            offset += extend_seq_len
-            if extend_seq_len == forward_batch.seq_lens_cpu[i]:     # first chunked prefill batch
-                self.extend_logits_offsets[i].fill_(0.)
+            # Keys contain the full history, not just this prefill chunk.
+            offset += seq_len
+            if (
+                forward_batch.token_to_kv_pool.device == "cpu"
+                and NSA_FUSE_LOGITS_RECALL_EXTEND
+                and extend_seq_len == forward_batch.seq_lens_cpu[i]
+            ):  # first chunked prefill batch
+                self.extend_logits_offsets[i].fill_(0.0)
 
         k_fp8 = torch.cat(k_fp8_list, dim=0).view(torch.float8_e4m3fn)
         k_scale = torch.cat(k_scale_list, dim=0).view(torch.float32).squeeze(-1)
@@ -538,7 +603,7 @@ class Indexer(CustomOp):
                 ks,
                 ke,
                 page_table_1, extend_seq_lens, extend_seq_to_req,
-                device_pool_buf, host_pool_buf,
+                transport_view(device_pool_buf), transport_view(host_pool_buf),
                 device_pool_loc_alloc_buf,
                 device_pool_priority, device_pool_loc_small_priority,
                 device_token_to_host, host_token_to_device,
@@ -671,6 +736,7 @@ class Indexer(CustomOp):
         forward_batch: ForwardBatch,
         layer_id: int,
     ) -> Optional[torch.Tensor]:
+        forward_batch._echo_nsa_prefetch_layer = layer_id
         if is_hip():
             from sglang.srt.layers.attention.nsa.tilelang_kernel import act_quant
         elif not is_npu():
@@ -693,6 +759,8 @@ class Indexer(CustomOp):
 
         # skip NSA if attention backend choose to skip this batch
         if metadata is None:
+            if self.share_topk:
+                forward_batch._echo_nsa_selection = (layer_id, None)
             return None
 
         query, key = self._get_q_k_bf16(q_lora, x, positions, enable_dual_stream)
@@ -730,9 +798,12 @@ class Indexer(CustomOp):
                 #     print(
                 #         "HACK: seq_lens empty but x not empty, hackily return all-invalid topk_result"
                 #     )
-                return torch.full(
+                topk_result = torch.full(
                     (x.shape[0], self.index_topk), -1, dtype=torch.int, device="cuda"
                 )
+                if self.share_topk:
+                    forward_batch._echo_nsa_selection = (layer_id, topk_result)
+                return topk_result
 
             if forward_batch.forward_mode.is_decode_or_idle():
                 topk_result = self._get_topk_paged(
@@ -750,6 +821,8 @@ class Indexer(CustomOp):
                 topk=self.index_topk,
                 layer_id=layer_id,
             )
+        if self.share_topk:
+            forward_batch._echo_nsa_selection = (layer_id, topk_result)
         return topk_result
 
     def forward_npu(

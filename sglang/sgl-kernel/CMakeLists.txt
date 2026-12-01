@@ -560,6 +560,9 @@ install(TARGETS spatial_ops LIBRARY DESTINATION sgl_kernel)
 
 
 # ============================ DeepGEMM (JIT) ============================= #
+# ECHO supplies a separate customized DeepGEMM distribution.
+option(ECHO_EXTERNAL_DEEPGEMM "Use separately built ECHO DeepGEMM" OFF)
+if (NOT ECHO_EXTERNAL_DEEPGEMM)
 # Create a separate library for DeepGEMM's Python API.
 # This keeps its compilation isolated from the main common_ops.
 # DeepGEMM uses pybind11 and torch/python.h, so it must use the full CPython
@@ -610,6 +613,8 @@ install(DIRECTORY "${repo-cutlass_SOURCE_DIR}/include/cute/"
 
 install(DIRECTORY "${repo-cutlass_SOURCE_DIR}/include/cutlass/"
         DESTINATION "deep_gemm/include/cutlass")
+
+endif() # NOT ECHO_EXTERNAL_DEEPGEMM
 
 # triton_kernels
 install(DIRECTORY "${repo-triton_SOURCE_DIR}/python/triton_kernels/triton_kernels/"

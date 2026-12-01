@@ -1765,6 +1765,7 @@ class ModelRunner:
                     enable_memory_saver=self.server_args.enable_memory_saver,
                     start_layer=self.start_layer,
                     end_layer=self.end_layer,
+                    use_nsa=True,
                 )
                 self.token_to_kv_pool = NSATokenToKVPoolHost(
                     self.max_total_num_tokens,
@@ -1780,6 +1781,7 @@ class ModelRunner:
                     index_head_dim=get_nsa_index_head_dim(self.model_config.hf_config),
                     device_pool=self.token_to_kv_pool_device,
                     max_num_reqs=max_num_reqs,
+                    indexer_owners=getattr(self.model_config.hf_config, "echo_indexer_owners", None),
                 )
             else:
                 self.token_to_kv_pool = NSATokenToKVPool(
@@ -2211,36 +2213,44 @@ class ModelRunner:
         )
 
         if can_run_graph:
+            _t0 = time.perf_counter() if getattr(self.token_to_kv_pool, "enable_diag_stats", False) else 0.0
             ret = self.graph_runner.replay(
                 forward_batch,
                 skip_attn_backend_init=skip_attn_backend_init,
                 pp_proxy_tensors=pp_proxy_tensors,
             )
+            if _t0:
+                self._record_echo_diag("decode_graph", time.perf_counter() - _t0, forward_batch.batch_size)
             return ret, can_run_graph
 
+        _t0 = time.perf_counter() if getattr(self.token_to_kv_pool, "enable_diag_stats", False) else 0.0
         # For MLP sync
         if forward_batch.global_num_tokens_cpu is not None:
             forward_batch.prepare_mlp_sync_batch(self)
 
         if forward_batch.forward_mode.is_decode():
+            _mode_tag = "decode_eager"
             ret = self.forward_decode(
                 forward_batch,
                 skip_attn_backend_init=skip_attn_backend_init,
                 pp_proxy_tensors=pp_proxy_tensors,
             )
         elif forward_batch.forward_mode.is_extend():
+            _mode_tag = "extend"
             ret = self.forward_extend(
                 forward_batch,
                 skip_attn_backend_init=skip_attn_backend_init,
                 pp_proxy_tensors=pp_proxy_tensors,
             )
         elif forward_batch.forward_mode.is_split_prefill():
+            _mode_tag = "split_prefill"
             ret = self.forward_split_prefill(
                 forward_batch,
                 reinit_attn_backend=reinit_attn_backend,
                 forward_count=split_forward_count,
             )
         elif forward_batch.forward_mode.is_idle():
+            _mode_tag = "idle"
             ret = self.forward_idle(forward_batch, pp_proxy_tensors=pp_proxy_tensors)
         else:
             raise ValueError(f"Invalid forward mode: {forward_batch.forward_mode}")
@@ -2251,7 +2261,42 @@ class ModelRunner:
         ):
             forward_batch.post_forward_mlp_sync_batch(ret)
 
+        if _t0:
+            _ntok = int(forward_batch.input_ids.numel()) if forward_batch.input_ids is not None else 0
+            self._record_echo_diag(_mode_tag, time.perf_counter() - _t0, _ntok)
+
         return ret, can_run_graph
+
+    def _record_echo_diag(self, mode_tag: str, dt_s: float, num_tokens: int):
+        if not hasattr(self, "_echo_diag_modes"):
+            self._echo_diag_modes = {}
+            self._echo_diag_last_log = time.perf_counter()
+        entry = self._echo_diag_modes.get(mode_tag)
+        if entry is None:
+            self._echo_diag_modes[mode_tag] = [1, dt_s, num_tokens]
+        else:
+            entry[0] += 1
+            entry[1] += dt_s
+            entry[2] += num_tokens
+        now = time.perf_counter()
+        if now - self._echo_diag_last_log >= 15.0:
+            self._echo_diag_last_log = now
+            self.log_echo_diag(tag="periodic")
+
+    def log_echo_diag(self, tag: str = "flush"):
+        if not getattr(self.token_to_kv_pool, "enable_diag_stats", False):
+            return
+        import json as _json
+        snap = self.token_to_kv_pool.get_diag_snapshot()
+        modes = getattr(self, "_echo_diag_modes", {})
+        modes_fmt = {
+            k: {"steps": v[0], "total_s": round(v[1], 3), "avg_ms": round(1000.0 * v[1] / max(1, v[0]), 2), "tokens": v[2]}
+            for k, v in modes.items()
+        }
+        payload = {"tag": tag, "tp_rank": self.tp_rank, "modes": modes_fmt, "kv": snap}
+        logger.info(f"[ECHO_DIAG] {_json.dumps(payload)}")
+        if tag == "flush":
+            self._echo_diag_modes = {}
 
     def _preprocess_logits(
         self, logits_output: LogitsProcessorOutput, sampling_info: SamplingBatchInfo

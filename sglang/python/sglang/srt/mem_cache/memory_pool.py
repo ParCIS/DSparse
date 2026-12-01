@@ -1270,10 +1270,15 @@ class MLATokenToKVPool(KVCache):
                 # The padded slot 0 is used for writing dummy outputs from padded tokens.
                 self.kv_buffer = [
                     torch.zeros(
-                        (size + page_size, 1, self.kv_cache_dim),
+                        (
+                            ((size + page_size + 63) // 64 * 64)
+                            if self.use_nsa and self.nsa_kv_cache_store_fp8
+                            else size + page_size,
+                            1, self.kv_cache_dim,
+                        ),
                         dtype=self.store_dtype,
                         device=device,
-                    )
+                    )[: size + page_size]
                     for _ in range(layer_num)
                 ]
 

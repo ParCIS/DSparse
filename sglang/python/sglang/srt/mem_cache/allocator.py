@@ -579,7 +579,20 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
 
             from sglang.srt.mem_cache.memory_pool_host import NSATokenToKVPoolHost
             if isinstance(self._kvcache, NSATokenToKVPoolHost):
-                self._kvcache.free_req_device_pool(free_index)
+                # Free all slots of every released host page so partial-page
+                # frees (e.g. RadixCache tail or chunked-prefill duplicates)
+                # never leave stale host->device mappings on recycled pages.
+                valid_pages = free_page_indices[free_page_indices > 0]
+                if valid_pages.numel() > 0:
+                    full_free_indices = (
+                        valid_pages[:, None] * self.page_size
+                        + torch.arange(
+                            self.page_size,
+                            device=valid_pages.device,
+                            dtype=valid_pages.dtype,
+                        )
+                    ).reshape(-1)
+                    self._kvcache.free_req_device_pool(full_free_indices)
         else:
             self.free_group.append(free_index)
 
@@ -613,6 +626,7 @@ class CudaGraphTokenToKVPoolAllocator:
         device: str,
         kvcache: KVCache,
         need_sort: bool,
+        shared_last_alloc_size_tensor: torch.Tensor | None = None,
     ):
         self.size = size
         self.device = device
@@ -628,8 +642,10 @@ class CudaGraphTokenToKVPoolAllocator:
         self.available_size_tensor = torch.empty(
             (1,), dtype=torch.int32, device=self.device
         )
-        self.last_alloc_size_tensor = torch.empty(
-            (1,), dtype=torch.int32, device=self.device
+        self.last_alloc_size_tensor = (
+            shared_last_alloc_size_tensor
+            if shared_last_alloc_size_tensor is not None
+            else torch.empty((1,), dtype=torch.int32, device=self.device)
         )
         self.alloc_counter = torch.empty((1,), dtype=torch.int32, device=self.device)
         self._grid = (
@@ -672,6 +688,11 @@ class CudaGraphTokenToKVPoolAllocator:
             self.available_size_tensor,
             self.last_alloc_size_tensor,
             BLOCK=_CUDA_GRAPH_ALLOCATOR_BLOCK,
+        )
+        _cuda_graph_allocator_alloc_commit_kernel[(1,)](
+            need_size,
+            self.available_size_tensor,
+            self.last_alloc_size_tensor,
         )
 
     def post_alloc(
@@ -775,9 +796,18 @@ def _cuda_graph_allocator_alloc_kernel(
         tl.store(device_pool_loc_alloc_ptr + offs, 0, mask=mask)
         base += stride
 
-    if pid == 0:
-        tl.store(available_size_ptr, available_size - alloc_size)
-        tl.store(last_alloc_size_ptr, alloc_size)
+
+@triton.jit
+def _cuda_graph_allocator_alloc_commit_kernel(
+    need_size_ptr,
+    available_size_ptr,
+    last_alloc_size_ptr,
+):
+    need_size = tl.load(need_size_ptr).to(tl.int32)
+    available_size = tl.load(available_size_ptr).to(tl.int32)
+    alloc_size = tl.minimum(need_size, available_size)
+    tl.store(available_size_ptr, available_size - alloc_size)
+    tl.store(last_alloc_size_ptr, alloc_size)
 
 
 @triton.jit

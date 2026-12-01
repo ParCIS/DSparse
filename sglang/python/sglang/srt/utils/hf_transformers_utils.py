@@ -184,11 +184,16 @@ def get_config(
             model, trust_remote_code=trust_remote_code, revision=revision, **kwargs
         )
     except ValueError as e:
-        if not "deepseek_v32" in str(e):
-            raise e
-        config = _load_deepseek_v32_model(
-            model, trust_remote_code=trust_remote_code, revision=revision, **kwargs
-        )
+        if "glm_moe_dsa" in str(e):
+            from sglang.srt.configs.glm_moe_dsa import GlmMoeDsaConfig
+
+            config = GlmMoeDsaConfig.from_pretrained(model, revision=revision, **kwargs)
+        elif "deepseek_v32" in str(e):
+            config = _load_deepseek_v32_model(
+                model, trust_remote_code=trust_remote_code, revision=revision, **kwargs
+            )
+        else:
+            raise
 
     if (
         config.architectures is not None
@@ -371,7 +376,27 @@ def get_tokenizer(
     except ValueError as e:
         # If the error pertains to the tokenizer class not existing or not
         # currently being imported, suggest using the --trust-remote-code flag.
-        if not trust_remote_code and (
+        if "TokenizersBackend" in str(e):
+            # Transformers 5 renamed its generic fast tokenizer. Load the
+            # same tokenizer.json and template without changing the model files.
+            if tokenizer_mode == "slow":
+                raise ValueError("TokenizersBackend requires a fast tokenizer") from e
+            from transformers.models.auto.tokenization_auto import get_tokenizer_config
+
+            compat_kwargs = dict(kwargs)
+            compat_kwargs.setdefault("revision", tokenizer_revision)
+            tokenizer_config = get_tokenizer_config(tokenizer_name, revision=compat_kwargs["revision"])
+            extra = tokenizer_config.get("extra_special_tokens")
+            if isinstance(extra, list):
+                compat_kwargs.setdefault("extra_special_tokens", {})
+                compat_kwargs.setdefault("additional_special_tokens", list(dict.fromkeys(
+                    tokenizer_config.get("additional_special_tokens", []) + extra
+                )))
+            tokenizer = PreTrainedTokenizerFast.from_pretrained(
+                tokenizer_name, *args,
+                clean_up_tokenization_spaces=False, **compat_kwargs,
+            )
+        elif not trust_remote_code and (
             "does not exist or is not currently imported." in str(e)
             or "requires you to execute the tokenizer file" in str(e)
         ):

@@ -833,6 +833,7 @@ class Req:
 
     def reset_for_retract(self):
         self.prefix_indices = torch.empty((0,), dtype=torch.int64)
+        self.last_matched_prefix_len = 0
         self.last_node = None
         self.swa_uuid_for_lock = None
         self.extend_input_len = 0

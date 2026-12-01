@@ -281,7 +281,10 @@ class AWQMarlinConfig(QuantizationConfig):
             return AWQMarlinLinearMethod(self)
         elif isinstance(layer, FusedMoE):
             from sglang.srt.layers.quantization.moe_wna16 import MoeWNA16Config
+            from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
 
+            if is_layer_skipped_awq(prefix, self.modules_to_not_convert):
+                return UnquantizedFusedMoEMethod()
             if not check_moe_marlin_supports_layer(layer, self.group_size):
                 logger.warning_once(
                     f"Layer '{prefix}' is not supported by AWQMoeMarlin. "
@@ -596,6 +599,26 @@ class AWQMoEMethod(FusedMoEMethodBase):
                 "quant_method": FusedMoeWeightScaleSupported.GROUP.value,
             }
         )
+        orig_weight_loader = extra_weight_attrs.get("weight_loader")
+        if orig_weight_loader is not None:
+            def _awq_marlin_weight_loader(
+                param, loaded_weight, weight_name, shard_id, expert_id, *args, **kwargs
+            ):
+                if getattr(loaded_weight, "_echo_ct_marlin", None) is not None:
+                    from sglang.srt.layers.quantization.glm_int4_packing import (
+                        load_ct_marlin_expert_shard,
+                    )
+                    tp_rank = layer.moe_tp_rank
+                    tp_size = layer.moe_tp_size
+                    load_ct_marlin_expert_shard(
+                        param.data[expert_id], loaded_weight, shard_id, tp_rank, tp_size
+                    )
+                    return
+                return orig_weight_loader(
+                    param, loaded_weight, weight_name, shard_id, expert_id, *args, **kwargs
+                )
+
+            extra_weight_attrs["weight_loader"] = _awq_marlin_weight_loader
 
         w13_qweight = torch.nn.Parameter(
             torch.empty(
@@ -687,10 +710,13 @@ class AWQMoEMethod(FusedMoEMethodBase):
             requires_grad=False,
         )
 
+        w13_size_k = layer.w13_qweight.shape[1]
+        w2_size_k = layer.w2_qweight.shape[1]
+
         marlin_w13_qweight = awq_marlin_moe_repack(
             layer.w13_qweight,
             layer.w13_g_idx_sort_indices,
-            size_k=layer.w13_qweight.shape[1],
+            size_k=w13_size_k,
             size_n=layer.w13_qweight.shape[2] * self.quant_config.pack_factor,
             num_bits=self.quant_config.weight_bits,
         )
@@ -699,7 +725,7 @@ class AWQMoEMethod(FusedMoEMethodBase):
         marlin_w2_qweight = awq_marlin_moe_repack(
             layer.w2_qweight,
             layer.w2_g_idx_sort_indices,
-            size_k=layer.w2_qweight.shape[1],
+            size_k=w2_size_k,
             size_n=layer.w2_qweight.shape[2] * self.quant_config.pack_factor,
             num_bits=self.quant_config.weight_bits,
         )
@@ -708,7 +734,7 @@ class AWQMoEMethod(FusedMoEMethodBase):
         # hidden_size->intermediate_size
         marlin_w13_scales = marlin_moe_permute_scales(
             s=layer.w13_scales,
-            size_k=layer.intermediate_size_per_partition,
+            size_k=w13_size_k,
             size_n=layer.w13_scales.shape[2],
             group_size=self.quant_config.group_size,
         )
@@ -717,7 +743,7 @@ class AWQMoEMethod(FusedMoEMethodBase):
 
         marlin_w2_scales = marlin_moe_permute_scales(
             s=layer.w2_scales,
-            size_k=layer.intermediate_size_per_partition,
+            size_k=w2_size_k,
             size_n=layer.w2_scales.shape[2],
             group_size=self.quant_config.group_size,
         )
@@ -755,12 +781,12 @@ class AWQMoEMethod(FusedMoEMethodBase):
             self.moe_runner_config.activation == "silu"
         ), "Only SiLU activation is supported."
 
-        # The input must currently be float16
         x = dispatch_output.hidden_states
         topk_output = dispatch_output.topk_output
 
         orig_dtype = x.dtype
-        x = x.half()
+        if orig_dtype not in (torch.float16, torch.bfloat16):
+            x = x.half()
 
         topk_weights, topk_ids, router_logits = topk_output
 
@@ -777,6 +803,9 @@ class AWQMoEMethod(FusedMoEMethodBase):
             sort_indices2=layer.w2_g_idx_sort_indices,
             w1_zeros=layer.w13_qzeros,
             w2_zeros=layer.w2_qzeros,
+            workspace=layer.workspace,
             num_bits=self.quant_config.weight_bits,
-        ).to(orig_dtype)
+        )
+        if output.dtype != orig_dtype:
+            output = output.to(orig_dtype)
         return StandardCombineInput(hidden_states=output)

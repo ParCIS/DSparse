@@ -22,9 +22,9 @@ from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.attention.nsa_backend import NSAMetadata
 from sglang.srt.layers.attention.nsa_backend import NSA_USE_CUDA_GRAPH
 from sglang.srt.mem_cache.recall_ops import (
-    protect, get_free_loc, free_update, set_update,
+    protect, get_free_loc, free_update, set_update, update_priority_cuda_graph,
     recall_check_available_size,
-    mark_host_need_recall, recall_update, recall_update_extend,
+    mark_host_need_recall, dedup_recall_host_indices, recall_update, recall_update_extend,
     recall_update_with_prefetch, clear_decode_prefetch_mappings,
     set_mla_kv_buffer_cuda_graph,
 )
@@ -70,6 +70,7 @@ class HostKVCache(abc.ABC):
         layout: str,
         pin_memory: bool,
         device: str,
+        num_tokens: Optional[int] = None,
     ):
         self.device_pool = device_pool
         self.page_size = page_size
@@ -79,7 +80,9 @@ class HostKVCache(abc.ABC):
 
         self.dtype = device_pool.store_dtype
         self.size_per_token = self.get_size_per_token()
-        if host_size > 0:
+        if num_tokens is not None:
+            self.size = int(num_tokens)
+        elif host_size > 0:
             self.size = int(host_size * 1e9 // self.size_per_token)
         else:
             self.size = int(device_pool.size * host_to_device_ratio)
@@ -511,7 +514,9 @@ class MLATokenToKVPoolHost(HostKVCache):
         pin_memory: bool = True,
         device: str = "cpu",
         use_nsa: bool = False,
+        num_tokens: Optional[int] = None,
     ):
+        self.use_nsa = use_nsa
         super().__init__(
             device_pool,
             host_to_device_ratio,
@@ -520,6 +525,7 @@ class MLATokenToKVPoolHost(HostKVCache):
             layout,
             pin_memory,
             device,
+            num_tokens=num_tokens,
         )
         self.data_refs = [self.kv_buffer[i] for i in range(self.layer_num)]
         self.data_ptrs = torch.tensor(
@@ -527,7 +533,6 @@ class MLATokenToKVPoolHost(HostKVCache):
             dtype=torch.uint64,
             device=self.device_pool.device,
         )
-        self.use_nsa = use_nsa
         self.nsa_kv_cache_store_fp8 = device_pool.nsa_kv_cache_store_fp8
         self.kv_cache_dim = device_pool.kv_cache_dim
         self.mem_usage = 0
@@ -538,7 +543,7 @@ class MLATokenToKVPoolHost(HostKVCache):
         self.layer_num = self.device_pool.layer_num
 
         return (
-            (self.kv_lora_rank + self.qk_rope_head_dim)
+            (self.device_pool.kv_cache_dim)
             * 1
             * self.dtype.itemsize
             * self.layer_num
@@ -548,19 +553,22 @@ class MLATokenToKVPoolHost(HostKVCache):
         return self.get_size_per_token()
 
     def init_kv_buffer(self):
+        # PagedTokenToKVPoolAllocator allocates page IDs 1..num_pages (slot 0..page_size-1
+        # is the reserved padding page), so NSA host pools need size + page_size backing slots.
+        backing_size = self.size + self.page_size if getattr(self, "use_nsa", False) else self.size
         if self.layout == "layer_first":
             dims = (
                 self.layer_num,
-                self.size,
+                backing_size,
                 1,
-                self.kv_lora_rank + self.qk_rope_head_dim,
+                self.device_pool.kv_cache_dim,
             )
         elif self.layout == "page_first":
             dims = (
-                self.size,
+                backing_size,
                 self.layer_num,
                 1,
-                self.kv_lora_rank + self.qk_rope_head_dim,
+                self.device_pool.kv_cache_dim,
             )
         elif self.layout == "page_first_direct":
             dims = (
@@ -568,12 +576,12 @@ class MLATokenToKVPoolHost(HostKVCache):
                 self.layer_num,
                 self.page_size,
                 1,
-                self.kv_lora_rank + self.qk_rope_head_dim,
+                self.device_pool.kv_cache_dim,
             )
         else:
             raise ValueError(f"Unsupported layout: {self.layout}")
         self.token_stride_size = (
-            self.kv_lora_rank + self.qk_rope_head_dim
+            self.device_pool.kv_cache_dim
         ) * self.dtype.itemsize
         self.layout_dim = self.token_stride_size * self.layer_num
 
@@ -696,7 +704,7 @@ class MLATokenToKVPoolHost(HostKVCache):
                 self.layer_num,
                 self.page_size,
                 1,
-                self.kv_lora_rank + self.qk_rope_head_dim,
+                self.device_pool.kv_cache_dim,
             ),
             dtype=self.dtype,
             device=self.device,
@@ -709,14 +717,14 @@ class MLATokenToKVPoolHost(HostKVCache):
                 self.layer_num,
                 self.page_size,
                 1,
-                self.kv_lora_rank + self.qk_rope_head_dim,
+                self.device_pool.kv_cache_dim,
             )
         elif self.layout == "page_first":
             self.kv_buffer[index : index + self.page_size, :, :, :] = data_page.reshape(
                 self.page_size,
                 self.layer_num,
                 1,
-                self.kv_lora_rank + self.qk_rope_head_dim,
+                self.device_pool.kv_cache_dim,
             )
         elif self.layout == "page_first_direct":
             real_index = index // self.page_size
@@ -725,7 +733,7 @@ class MLATokenToKVPoolHost(HostKVCache):
                 self.layer_num,
                 self.page_size,
                 1,
-                self.kv_lora_rank + self.qk_rope_head_dim,
+                self.device_pool.kv_cache_dim,
             )
         else:
             raise ValueError(f"Unsupported layout: {self.layout}")
@@ -744,18 +752,18 @@ class MLATokenToKVPoolHost(HostKVCache):
                     k_ptr = (
                         kv_buffer_data_ptr
                         + indices[index]
-                        * (self.kv_lora_rank + self.qk_rope_head_dim)
+                        * (self.device_pool.kv_cache_dim)
                         * self.dtype.itemsize
                         + layer_id
                         * self.size
-                        * (self.kv_lora_rank + self.qk_rope_head_dim)
+                        * (self.device_pool.kv_cache_dim)
                         * self.dtype.itemsize
                     )
                     ptr_list.append(k_ptr)
             element_size = (
                 self.dtype.itemsize
                 * self.page_size
-                * (self.kv_lora_rank + self.qk_rope_head_dim)
+                * (self.device_pool.kv_cache_dim)
             )
             element_size_list = [element_size] * len(ptr_list)
         elif self.layout in ["page_first", "page_first_direct"]:
@@ -764,7 +772,7 @@ class MLATokenToKVPoolHost(HostKVCache):
                     kv_buffer_data_ptr
                     + indices[index]
                     * self.layer_num
-                    * (self.kv_lora_rank + self.qk_rope_head_dim)
+                    * (self.device_pool.kv_cache_dim)
                     * self.dtype.itemsize
                 )
                 ptr_list.append(k_ptr)
@@ -772,7 +780,7 @@ class MLATokenToKVPoolHost(HostKVCache):
                 self.layer_num
                 * self.dtype.itemsize
                 * self.page_size
-                * (self.kv_lora_rank + self.qk_rope_head_dim)
+                * (self.device_pool.kv_cache_dim)
             )
             element_size_list = [element_size] * len(ptr_list)
         else:
@@ -803,26 +811,23 @@ class NSATokenToKVPoolHost(MLATokenToKVPoolHost):
         max_num_reqs: int,
         start_layer: Optional[int] = None,
         end_layer: Optional[int] = None,
+        indexer_owners: Optional[Sequence[int]] = None,
     ):
         kv_lora_rank = device_pool.kv_lora_rank
         qk_rope_head_dim = device_pool.qk_rope_head_dim
         layer_num = device_pool.layer_num
-        size_per_token = (
-            (kv_lora_rank + qk_rope_head_dim)
-            * 1
-            * device_pool.dtype.itemsize
-            * device_pool.layer_num
-        )
         super().__init__(
             device_pool=device_pool,
-            host_size=size * size_per_token / 1e9,
+            host_size=-1,
             host_to_device_ratio=-1,
             page_size=page_size,
             layout="layer_first",
             pin_memory=True,
             device="cpu",
             use_nsa=True,
+            num_tokens=size,
         )
+        self.host_pool_size = self.size + self.page_size
         # self.index_k_dtype = torch.float8_e4m3fn
         # self.index_k_scale_dtype = torch.float32
         self.index_head_dim = index_head_dim
@@ -833,7 +838,18 @@ class NSATokenToKVPoolHost(MLATokenToKVPoolHost):
         with (
             nullcontext()
         ):
-            self.index_k_with_scale_buffer = [
+            # GLM shared layers reuse token selections and never write index K.
+            # Keep layer-addressable aliases while allocating only actual owners.
+            owners = list(range(self.start_layer, self.start_layer + layer_num)) if indexer_owners is None else list(indexer_owners[self.start_layer:self.start_layer + layer_num])
+            if len(owners) != layer_num or any(
+                owner < self.start_layer or owner > self.start_layer + i
+                or owners[owner - self.start_layer] != owner
+                for i, owner in enumerate(owners)
+            ):
+                raise ValueError("Invalid NSA indexer owners for local layers")
+            self.indexer_owners = owners
+            owner_buffers = {
+                owner:
                 torch.zeros(
                     # Layout:
                     #     ref: test_attention.py :: kv_cache_cast_to_fp8
@@ -851,10 +867,13 @@ class NSATokenToKVPoolHost(MLATokenToKVPoolHost):
                     dtype=self.index_k_with_scale_buffer_dtype,
                     device=device,
                 )
-                for _ in range(layer_num)
-            ]
+                for owner in sorted(set(owners))
+            }
+            self.index_k_with_scale_buffer = [owner_buffers[owner] for owner in owners]
+            self.unique_index_k_buffers = list(owner_buffers.values())
+            logger.info("NSA index cache: %s unique owners / %s layers", len(owner_buffers), layer_num)
             self.host_token_to_device = torch.full(
-                (self.layer_num, self.size + 1), I32_MAX,
+                (self.layer_num, self.host_pool_size + 1), I32_MAX,
                 device=device_pool.device, dtype=torch.int32
             )   # I32_MAX stands for not in device cache
             self.host_token_to_device[:, 0] = 0     # 0 for mapping padding
@@ -865,13 +884,20 @@ class NSATokenToKVPoolHost(MLATokenToKVPoolHost):
             )   # I32_MAX stands for free, +1 to align with allocator
 
         if NSA_USE_CUDA_GRAPH:
+            # All layers share `self.device_pool_loc_alloc_buf`, so they must
+            # share a single `last_alloc_size_tensor` to ensure tail zeroing
+            # never leaves stale indices from a previous layer.
+            self._shared_last_alloc_size_tensor = torch.full(
+                (1,), device_pool.size, dtype=torch.int32, device=device_pool.device
+            )
             self.device_pool_allocator = [
                 CudaGraphTokenToKVPoolAllocator(
                     device_pool.size,
                     device_pool.dtype,
                     device_pool.device,
                     device_pool,
-                    need_sort=False
+                    need_sort=False,
+                    shared_last_alloc_size_tensor=self._shared_last_alloc_size_tensor,
                 ) for _ in range(self.layer_num)
             ]
         else:
@@ -915,7 +941,10 @@ class NSATokenToKVPoolHost(MLATokenToKVPoolHost):
         self.host_transfer_req_events = [dict() for _ in range(self.layer_num)]
 
         self.host_need_recall = torch.zeros(
-            self.size + 1, dtype=torch.bool, device=device_pool.device
+            self.host_pool_size + 1, dtype=torch.int32, device=device_pool.device
+        )
+        self.dedup_recall_size = torch.zeros(
+            (1,), dtype=torch.int32, device=device_pool.device
         )
 
         self.mem_usage = 0
@@ -948,21 +977,116 @@ class NSATokenToKVPoolHost(MLATokenToKVPoolHost):
                 (
                     max_num_reqs,
                     self.decode_prefetch_max,
-                    self.kv_lora_rank + self.qk_rope_head_dim,
+                    self.kv_cache_dim,
                 ),
                 device=device_pool.device,
-                dtype=torch.bfloat16,
+                dtype=device_pool.store_dtype,
             )
+        self.enable_diag_stats = os.getenv("ECHO_DIAG_STATS", "0") == "1"
+        if self.enable_diag_stats:
+            dev = device_pool.device
+            self.diag_decode_selected = torch.zeros(self.layer_num, dtype=torch.int64, device=dev)
+            self.diag_decode_miss = torch.zeros(self.layer_num, dtype=torch.int64, device=dev)
+            self.diag_decode_evict = torch.zeros(self.layer_num, dtype=torch.int64, device=dev)
+            self.diag_decode_prefetch_attempted = torch.zeros(self.layer_num, dtype=torch.int64, device=dev)
+            self.diag_decode_prefetch_useful = torch.zeros(self.layer_num, dtype=torch.int64, device=dev)
+            self.diag_extend_selected = torch.zeros(self.layer_num, dtype=torch.int64, device=dev)
+            self.diag_extend_miss = torch.zeros(self.layer_num, dtype=torch.int64, device=dev)
+            self.diag_extend_evict = torch.zeros(self.layer_num, dtype=torch.int64, device=dev)
+            self.diag_set_evict = torch.zeros(self.layer_num, dtype=torch.int64, device=dev)
+            self.diag_offload_tokens = torch.zeros(1, dtype=torch.int64, device=dev)
+
+    def reset_diag_stats(self):
+        if not getattr(self, "enable_diag_stats", False):
+            return
+        self.diag_decode_selected.zero_()
+        self.diag_decode_miss.zero_()
+        self.diag_decode_evict.zero_()
+        self.diag_decode_prefetch_attempted.zero_()
+        self.diag_decode_prefetch_useful.zero_()
+        self.diag_extend_selected.zero_()
+        self.diag_extend_miss.zero_()
+        self.diag_extend_evict.zero_()
+        self.diag_set_evict.zero_()
+        self.diag_offload_tokens.zero_()
+
+    def get_diag_snapshot(self):
+        if not getattr(self, "enable_diag_stats", False):
+            return None
+        dec_sel = self.diag_decode_selected.cpu()
+        dec_miss = self.diag_decode_miss.cpu()
+        dec_evict = self.diag_decode_evict.cpu()
+        pf_att = self.diag_decode_prefetch_attempted.cpu()
+        pf_use = self.diag_decode_prefetch_useful.cpu()
+        ext_sel = self.diag_extend_selected.cpu()
+        ext_miss = self.diag_extend_miss.cpu()
+        ext_evict = self.diag_extend_evict.cpu()
+        set_evict = self.diag_set_evict.cpu()
+        offload_tok = int(self.diag_offload_tokens.item())
+        avail_l0 = int(self.device_pool_allocator[0].available_size().item())
+        bytes_per_tok = int(self.kv_cache_dim * self.device_pool.store_dtype.itemsize)
+        owners = getattr(self, "indexer_owners", list(range(self.layer_num)))
+        full_mask = torch.tensor([owners[i] == i + self.start_layer for i in range(self.layer_num)], dtype=torch.bool)
+        shared_mask = ~full_mask
+
+        def _hit_rate(sel_t, miss_t):
+            s = int(sel_t.sum().item())
+            m = int(miss_t.sum().item())
+            return (1.0 - m / s) if s > 0 else 1.0
+
+        dec_sel_sum = int(dec_sel.sum().item())
+        dec_miss_sum = int(dec_miss.sum().item())
+        pf_att_sum = int(pf_att.sum().item())
+        pf_use_sum = int(pf_use.sum().item())
+        ext_sel_sum = int(ext_sel.sum().item())
+        ext_miss_sum = int(ext_miss.sum().item())
+        ext_evict_sum = int(ext_evict.sum().item())
+        set_evict_sum = int(set_evict.sum().item())
+        dec_evict_sum = int(dec_evict.sum().item())
+
+        return {
+            "dev_pool_cap": int(self.device_pool.size),
+            "dev_pool_avail_l0": avail_l0,
+            "dec_sel": dec_sel_sum,
+            "dec_miss": dec_miss_sum,
+            "dec_hit_rate": round(_hit_rate(dec_sel, dec_miss), 4),
+            "dec_hit_rate_full_idx": round(_hit_rate(dec_sel[full_mask], dec_miss[full_mask]), 4),
+            "dec_hit_rate_shared_idx": round(_hit_rate(dec_sel[shared_mask], dec_miss[shared_mask]), 4) if shared_mask.any() else None,
+            "dec_pf_att": pf_att_sum,
+            "dec_pf_useful": pf_use_sum,
+            "dec_pf_wasted": max(0, pf_att_sum - pf_use_sum),
+            "dec_sync_miss": max(0, dec_miss_sum - pf_use_sum),
+            "dec_evict": dec_evict_sum,
+            "ext_sel": ext_sel_sum,
+            "ext_miss": ext_miss_sum,
+            "ext_hit_rate": round(_hit_rate(ext_sel, ext_miss), 4),
+            "ext_evict": ext_evict_sum,
+            "set_evict": set_evict_sum,
+            "offload_tokens_per_layer": offload_tok,
+            "dec_h2d_mb": round((max(0, dec_miss_sum - pf_use_sum) + pf_att_sum) * bytes_per_tok / (1024 * 1024), 2),
+            "ext_h2d_mb": round(ext_miss_sum * bytes_per_tok / (1024 * 1024), 2),
+            "d2h_backup_mb": round(offload_tok * self.layer_num * bytes_per_tok / (1024 * 1024), 2),
+        }
 
     def reset_after_capture(self):
+        self.device_pool_priority[:, 0] = I32_MAX
         self.device_pool_priority[:, 1:].fill_(-1)
         self.host_token_to_device[:, 0] = 0
         self.host_token_to_device[:, 1: -1].fill_(I32_MAX)
+        self.host_token_to_device[:, -1] = -1
         self.device_token_to_host.fill_(I32_MAX)
+        self.fifo_counter.zero_()
+        self.host_need_recall.zero_()
         if hasattr(self, "decode_prefetch_host_loc"):
             self.decode_prefetch_host_loc.fill_(-1)
+        if hasattr(self, "device_pool_loc_alloc_buf"):
+            self.device_pool_loc_alloc_buf.zero_()
+        if hasattr(self, "free_index_device_buf"):
+            self.free_index_device_buf.zero_()
         for layer_id in range(self.layer_num):
             self.device_pool_allocator[layer_id].clear()
+        self.reset_diag_stats()
+
 
     def get_index_k_with_scale_buffer(self, layer_id: int) -> torch.Tensor:
         return self.index_k_with_scale_buffer[layer_id - self.start_layer]
@@ -997,6 +1121,8 @@ class NSATokenToKVPoolHost(MLATokenToKVPoolHost):
         index_k: torch.Tensor,
         index_k_scale: torch.Tensor,
     ) -> None:
+        if self.indexer_owners[layer_id - self.start_layer] != layer_id:
+            raise ValueError("Shared NSA layers must reuse selection, not write index K")
         buf = self.index_k_with_scale_buffer[layer_id - self.start_layer]
         index_buf_accessor.SetKAndS.execute(
             pool=self, buf=buf, loc=loc, index_k=index_k, index_k_scale=index_k_scale
@@ -1020,7 +1146,7 @@ class NSATokenToKVPoolHost(MLATokenToKVPoolHost):
             return np.prod(t.shape) * t.dtype.itemsize
 
         kv_size_bytes = get_tensor_size_bytes(self.kv_buffer)
-        for index_k_cache in self.index_k_with_scale_buffer:
+        for index_k_cache in self.unique_index_k_buffers:
             kv_size_bytes += get_tensor_size_bytes(index_k_cache)
         return kv_size_bytes
 
@@ -1106,7 +1232,33 @@ class NSATokenToKVPoolHost(MLATokenToKVPoolHost):
         layer_id = layer.layer_id
 
         if self.use_nsa and self.nsa_kv_cache_store_fp8:
-            raise NotImplementedError("NSA FP8 store not implemented in host pool.")
+            from sglang.srt.mem_cache.fp8_kv import write_packed_kv
+            from sglang.srt.layers.attention.nsa.quant_k_cache import quantize_k_cache
+            if not NSA_USE_CUDA_GRAPH or metadata is None:
+                raise RuntimeError("FP8 host writes require device-side NSA metadata")
+            need_size = metadata.nsa_non_padded if metadata.nsa_non_padded is not None else metadata.cu_seqlens_q[-1:]
+            allocator = self.device_pool_allocator[layer_id]
+            available = allocator.available_size().to(torch.int32)
+            free_size = torch.clamp_min(need_size - available, 0)
+            self.free_device_pool_cuda_graph(free_size, layer_id)
+            if self.enable_diag_stats:
+                self.diag_set_evict[layer_id - self.start_layer] += free_size.squeeze().to(torch.int64)
+                if layer_id == self.start_layer:
+                    self.diag_offload_tokens += need_size.squeeze().to(torch.int64)
+            device_loc = self.device_pool_loc_alloc_buf
+            allocator.alloc(need_size, device_loc)
+            self.update_priority_when_use(layer_id, device_loc, count=need_size)
+            set_update(
+                loc,
+                device_loc,
+                self.device_token_to_host[layer_id],
+                self.host_token_to_device[layer_id],
+                need_size=need_size,
+            )
+            packed = quantize_k_cache(torch.cat([cache_k_nope, cache_k_rope], dim=-1).unsqueeze(1)).view(torch.uint8).reshape(-1, 656)
+            # Same-stream writes complete before prefetch can read the host bytes.
+            write_packed_kv(packed, loc, device_loc, need_size,
+                self.device_pool.kv_buffer[layer_id], self.kv_buffer[layer_id])
         else:
             device_kv_buffer = _view_kv_buffer_as_logical_dtype(
                 self.device_pool.kv_buffer[layer_id - self.start_layer],
@@ -1138,13 +1290,14 @@ class NSATokenToKVPoolHost(MLATokenToKVPoolHost):
                 device_pool_loc = self.device_pool_loc_alloc_buf
                 self.device_pool_allocator[layer_id].alloc(need_size, device_pool_loc)
 
-                self.update_priority_when_use(layer_id, device_pool_loc)
+                self.update_priority_when_use(layer_id, device_pool_loc, count=need_size)
 
                 set_update(
                     loc,
                     device_pool_loc,
                     self.device_token_to_host[layer_id - self.start_layer],
                     self.host_token_to_device[layer_id - self.start_layer],
+                    need_size=need_size,
                 )
                 set_mla_kv_buffer_cuda_graph(
                     need_size,
@@ -1166,7 +1319,7 @@ class NSATokenToKVPoolHost(MLATokenToKVPoolHost):
                 # self.device_pool_loc_queue[layer_id].extend(zip(device_pool_loc.tolist(), loc.tolist()))
                 # print(f"{layer_id=} alloc {loc=} {device_pool_loc=} {device_pool_loc.shape=}")
 
-                self.update_priority_when_use(layer, device_pool_loc)
+                self.update_priority_when_use(layer_id, device_pool_loc)
 
                 # print(f"set {layer_id=} {loc=} {device_pool_loc=}")
                 self.host_token_to_device[layer_id - self.start_layer, loc] = device_pool_loc
@@ -1244,34 +1397,45 @@ class NSATokenToKVPoolHost(MLATokenToKVPoolHost):
         return streams[next_lane], req_ids
 
     def free_req_device_pool(self, free_index_host: torch.Tensor):
+        if free_index_host.numel() == 0:
+            return
+        # Protect slot 0 (padding) and ignore any out-of-range/negative sentinels.
+        valid_host = free_index_host[
+            (free_index_host > 0) & (free_index_host < self.host_pool_size)
+        ]
+        if valid_host.numel() == 0:
+            return
+        device_cap = self.device_pool.size
         for layer_id in range(self.layer_num):
-            free_index_device = self.host_token_to_device[layer_id, free_index_host]
-            # some tokens might have been freed during decoding
-            free_index_device = free_index_device[free_index_device < I32_MAX]
+            mapped_device = self.host_token_to_device[layer_id, valid_host]
+            # Only free live device slots in [1, device_cap] that are still owned
+            # by the corresponding host slot; ignore I32_MAX / <=0 / temp / re-owned slots.
+            valid_dev_mask = (mapped_device > 0) & (mapped_device <= device_cap)
+            self.host_token_to_device[layer_id, valid_host] = I32_MAX
+            if not torch.any(valid_dev_mask):
+                continue
+            cand_device = mapped_device[valid_dev_mask]
+            cand_host = valid_host[valid_dev_mask]
+            owned_mask = self.device_token_to_host[layer_id, cand_device] == cand_host
+            free_index_device = cand_device[owned_mask]
+            if free_index_device.numel() == 0:
+                continue
+            self.device_pool_priority[layer_id, free_index_device] = -1
+            self.device_token_to_host[layer_id, free_index_device] = I32_MAX
             if NSA_USE_CUDA_GRAPH:
                 free_size = torch.tensor(
                     free_index_device.shape[0],
                     device=self.device_pool.device,
                     dtype=torch.int32,
                 )
-            self.device_pool_priority[layer_id, free_index_device] = -1
-            self.device_token_to_host[layer_id, free_index_device] = I32_MAX
-            self.host_token_to_device[layer_id, free_index_host] = I32_MAX
-            if NSA_USE_CUDA_GRAPH:
                 self.device_pool_allocator[layer_id].free(free_index_device, free_size)
             else:
                 self.device_pool_allocator[layer_id].free(free_index_device)
-            continue
 
-            # print(f"{layer_id=} {self.device_pool_priority[layer_id, 0]=}")
-            print(f"{layer_id=} {(self.device_pool_priority[layer_id] == -1).sum()=}")
-            print(f"{layer_id=} {(self.device_token_to_host[layer_id] == I32_MAX).sum()=}")
-            # print(f"{layer_id=} {self.host_token_to_device[layer_id][-1]=}")
-            assert(self.host_token_to_device[layer_id][-1] == -1), f"{self.host_token_to_device[layer_id][-1]=}"
-            assert(self.host_token_to_device[layer_id][0] == 0), f"{self.host_token_to_device[layer_id][0]=}"
-            print(f"{layer_id=} {(self.host_token_to_device[layer_id] < I32_MAX).sum()=}")
-            print(f"{layer_id=} {self.device_pool_allocator[layer_id].available_size()=}")
-            # print(f"{layer_id=} {self.device_pool_allocator[layer_id].free_pages=}")
+    def dedup_decode_recall(self, recall_host_indices: torch.Tensor) -> torch.Tensor:
+        return dedup_recall_host_indices(
+            recall_host_indices, self.host_need_recall, self.dedup_recall_size
+        )
 
     def recall_miss_tokens_decode(
         self, 
@@ -1280,13 +1444,23 @@ class NSATokenToKVPoolHost(MLATokenToKVPoolHost):
         device_page_table_1: torch.Tensor,
         layer_id: int,
     ):
+        recall_host_indices = torch.unique(
+            recall_host_indices[
+                (recall_host_indices > 0) & (recall_host_indices < self.host_pool_size)
+            ]
+        )
+        recall_size = recall_host_indices.shape[0]
+        if recall_size == 0:
+            return
         device_pool_allocator = self.device_pool_allocator[layer_id - self.start_layer]
-        assert device_pool_allocator.available_size() == 0
-
-        # self.free_device_pool(recall_size, layer_id, required_host_indices.flatten().unique().tolist())
-        device_page_table_1 = device_page_table_1.flatten()
-        device_page_table_1 = device_page_table_1[device_page_table_1 < I32_MAX]
-        self.free_device_pool(recall_size, layer_id, device_page_table_1)
+        available_size = device_pool_allocator.available_size()
+        if available_size < recall_size:
+            free_size = recall_size - available_size
+            device_page_table_1 = device_page_table_1.flatten()
+            device_page_table_1 = device_page_table_1[
+                (device_page_table_1 > 0) & (device_page_table_1 <= self.device_pool.size)
+            ]
+            self.free_device_pool(free_size, layer_id, device_page_table_1)
         recall_device_indices = device_pool_allocator.alloc(recall_size)
         if recall_device_indices is None:
             raise RuntimeError("Device pool out of memory.")
@@ -1317,12 +1491,24 @@ class NSATokenToKVPoolHost(MLATokenToKVPoolHost):
                 recall_size, device_pool_allocator.available_size(), device_pool_allocator.size_in_tensor
             )
 
-        self.free_device_pool_cuda_graph(recall_size, layer_id, device_page_table_1)
+        if os.environ.get('ECHO_KV_DIAGNOSTICS') == '1':
+            protected = device_page_table_1[(device_page_table_1 > 0) & (device_page_table_1 < I32_MAX)]
+            hit_count = torch.unique(protected).numel()
+            missing = int(recall_size.item())
+            capacity = self.device_pool.size
+            if hit_count + missing > capacity:
+                raise RuntimeError(f"ECHO extend working set exceeds GPU cache: layer={layer_id}, hits={hit_count}, misses={missing}, capacity={capacity}; chunk rows={recall_host_indices.shape[0]}")
+        available_size = device_pool_allocator.available_size().to(torch.int32)
+        free_size = torch.clamp_min(recall_size - available_size, 0)
+        if self.enable_diag_stats:
+            self.diag_extend_miss[layer_id - self.start_layer] += recall_size.to(torch.int64)
+            self.diag_extend_evict[layer_id - self.start_layer] += free_size.to(torch.int64)
+        self.free_device_pool_cuda_graph(free_size, layer_id, device_page_table_1)
 
         recall_device_indices = self.device_pool_loc_alloc_buf
         device_pool_allocator.alloc(recall_size, recall_device_indices)
 
-        self.update_priority_when_use(layer_id, recall_device_indices)
+        self.update_priority_when_use(layer_id, recall_device_indices, count=recall_size)
 
         recall_update_extend(
             self.host_need_recall[:-1],
@@ -1335,6 +1521,8 @@ class NSATokenToKVPoolHost(MLATokenToKVPoolHost):
             self.kv_lora_rank,
             self.qk_rope_head_dim,
         )
+        # Keep host_need_recall zeroed at rest so decode dedup does not need a full-pool fill.
+        self.host_need_recall.zero_()
 
     def recall_miss_tokens_decode_cuda_graph(
         self, 
@@ -1342,7 +1530,10 @@ class NSATokenToKVPoolHost(MLATokenToKVPoolHost):
         recall_size: torch.Tensor,
         device_page_table_1: torch.Tensor,
         layer_id: int,
+        dedup: bool = True,
     ):
+        if dedup:
+            recall_size = self.dedup_decode_recall(recall_host_indices)
         recall_size = recall_size.to(torch.int32)
         device_pool_allocator = self.device_pool_allocator[layer_id - self.start_layer]
         # print(f"{layer_id=} {recall_size=} {device_pool_allocator.available_size()=}", flush=True)
@@ -1354,6 +1545,8 @@ class NSATokenToKVPoolHost(MLATokenToKVPoolHost):
         available_size = device_pool_allocator.available_size().to(torch.int32)
         free_size = recall_size - available_size
         free_size = torch.clamp_min(free_size, 0)
+        if self.enable_diag_stats:
+            self.diag_decode_evict[layer_id - self.start_layer] += free_size.to(torch.int64)
         self.free_device_pool_cuda_graph(free_size, layer_id, device_page_table_1)
 
         recall_device_indices = self.device_pool_loc_alloc_buf
@@ -1362,7 +1555,7 @@ class NSATokenToKVPoolHost(MLATokenToKVPoolHost):
         # if recall_device_indices is None:
         #     raise RuntimeError("Device pool out of memory.")
 
-        self.update_priority_when_use(layer_id, recall_device_indices)
+        self.update_priority_when_use(layer_id, recall_device_indices, count=recall_size)
 
         recall_update(
             recall_host_indices,
@@ -1393,6 +1586,8 @@ class NSATokenToKVPoolHost(MLATokenToKVPoolHost):
 
         available_size = device_pool_allocator.available_size().to(torch.int32)
         free_size = torch.clamp_min(recall_size - available_size, 0)
+        if self.enable_diag_stats:
+            self.diag_decode_evict[layer_id - self.start_layer] += free_size.to(torch.int64)
         protected_device_page_table_1 = torch.where(
             device_page_table_1 < prefetch_device_start,
             device_page_table_1,
@@ -1405,7 +1600,7 @@ class NSATokenToKVPoolHost(MLATokenToKVPoolHost):
         recall_device_indices = self.device_pool_loc_alloc_buf
         device_pool_allocator.alloc(recall_size, recall_device_indices)
 
-        self.update_priority_when_use(layer_id, recall_device_indices)
+        self.update_priority_when_use(layer_id, recall_device_indices, count=recall_size)
 
         recall_update_with_prefetch(
             recall_host_indices,
@@ -1430,11 +1625,22 @@ class NSATokenToKVPoolHost(MLATokenToKVPoolHost):
         )
     
     def update_priority_when_use(
-        self, 
+        self,
         layer_id: int,
         indices: torch.Tensor,  # come from device_pool_loc_alloc_buf
+        count: Optional[torch.Tensor] = None,
     ):
         # FIFO update
+        if count is not None and indices.is_cuda:
+            update_priority_cuda_graph(
+                self.device_pool_priority[layer_id],
+                indices,
+                count,
+                self.fifo_counter[layer_id],
+            )
+            self.fifo_counter[layer_id] += 1
+            return
+
         self.device_pool_priority[layer_id, indices] = self.fifo_counter[layer_id]
         self.fifo_counter[layer_id] += 1
 

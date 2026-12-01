@@ -2620,6 +2620,13 @@ class Scheduler(
                 self.grammar_backend.reset()
             self.req_to_token_pool.clear()
             self.token_to_kv_pool_allocator.clear()
+            if hasattr(self.tp_worker, "worker") and hasattr(self.tp_worker.worker.model_runner, "log_echo_diag"):
+                self.tp_worker.worker.model_runner.log_echo_diag(tag="flush")
+            elif hasattr(self.tp_worker, "model_runner") and hasattr(self.tp_worker.model_runner, "log_echo_diag"):
+                self.tp_worker.model_runner.log_echo_diag(tag="flush")
+            _kv_pool = self.token_to_kv_pool_allocator.get_kvcache()
+            if hasattr(_kv_pool, "reset_after_capture"):
+                _kv_pool.reset_after_capture()
 
             if self.draft_worker:
                 self.draft_worker.clear_cache_pool()

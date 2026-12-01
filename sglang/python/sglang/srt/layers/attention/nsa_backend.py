@@ -205,6 +205,8 @@ class NativeSparseAttnBackend(AttentionBackend):
     def __init__(self, model_runner: ModelRunner):
         super().__init__()
         self.forward_metadata: NSAMetadata
+        from sglang.srt.layers.attention.nsa.fp8_sparse_attention import FP8SparseAttention
+        self.fp8_sparse_attention = FP8SparseAttention()
         self.device = model_runner.device
         assert isinstance(model_runner.page_size, int)
         self.real_page_size = model_runner.page_size
@@ -229,6 +231,10 @@ class NativeSparseAttnBackend(AttentionBackend):
         global NSA_PREFILL_IMPL, NSA_DECODE_IMPL
         NSA_PREFILL_IMPL = model_runner.server_args.nsa_prefill
         NSA_DECODE_IMPL = model_runner.server_args.nsa_decode
+        self.use_flashmla_decode_meta = (
+            NSA_DECODE_IMPL == "flashmla_decode"
+            and getattr(model_runner.token_to_kv_pool, "device", None) != "cpu"
+        )
 
         self._arange_buf = torch.arange(16384, device=self.device, dtype=torch.int32)
 
@@ -341,7 +347,7 @@ class NativeSparseAttnBackend(AttentionBackend):
                     cache_seqlens=nsa_cache_seqlens_int32,
                     seq_len_q=1,  # TODO handle MTP which is not 1
                 )
-                if NSA_DECODE_IMPL == "flashmla_decode"
+                if self.use_flashmla_decode_meta
                 else None
             ),
             nsa_cache_seqlens_int32=nsa_cache_seqlens_int32,
@@ -387,7 +393,7 @@ class NativeSparseAttnBackend(AttentionBackend):
                     ),
                     seq_len_q=1,  # TODO handle MTP which is not 1
                 )
-                if NSA_DECODE_IMPL == "flashmla_decode"
+                if self.use_flashmla_decode_meta
                 else None
             ),
         }
@@ -429,7 +435,7 @@ class NativeSparseAttnBackend(AttentionBackend):
         nsa_cu_seqlens_q = self.get_device_int32_arange(len(nsa_cu_seqlens_k))
         real_page_table = self._transform_table_1_to_real(page_table_1)
 
-        if NSA_DECODE_IMPL == "flashmla_decode":
+        if self.use_flashmla_decode_meta:
             flashmla_metadata = self.decode_cuda_graph_metadata[
                 "flashmla_metadata"
             ].slice(slice(0, bs + 1))
@@ -521,7 +527,7 @@ class NativeSparseAttnBackend(AttentionBackend):
         else:
             assert metadata.real_page_table is metadata.page_table_1
 
-        if NSA_DECODE_IMPL == "flashmla_decode":
+        if self.use_flashmla_decode_meta:
             metadata.flashmla_metadata.copy_(
                 self._compute_flashmla_metadata(
                     cache_seqlens=nsa_cache_seqlens,
@@ -612,53 +618,82 @@ class NativeSparseAttnBackend(AttentionBackend):
 
         if forward_batch.token_to_kv_pool.device == "cpu":
             kv_cache = forward_batch.token_to_kv_pool.device_pool.get_key_buffer(layer.layer_id)
-            device_page_table_1 = forward_batch.token_to_kv_pool.host_token_to_device[
-                layer.layer_id, page_table_1
-            ]
-            # print(layer.layer_id, device_page_table_1.shape, device_page_table_1[-20:])
-
-            if os.getenv("EXTEND_OFFLOAD_DEBUG"):
-                _device_page_table_1 = torch.where(device_page_table_1 == I32_MAX, -1, device_page_table_1)
-                _used_device = torch.zeros(228000, dtype=bool, device=self.device)
-                _used_device[_device_page_table_1.flatten()] = 1
-                _used_device = torch.sum(_used_device[:-1])
-
-                _page_table_1 = torch.where(device_page_table_1 == I32_MAX, page_table_1, -1)
-                _used_host = torch.zeros(128000, dtype=bool, device=self.device)
-                _used_host[_page_table_1.flatten()] = 1
-                _used_host = torch.sum(_used_host[:-1])
-
-                _used = _used_host + _used_device
-                if _used > kv_cache.shape[0]:
-                    raise RuntimeError(
-                        f"{_used.item()=} {_used_host.item()=} {_used_device.item()=} but {kv_cache.shape[0]=}"
-                    )
-            if NSA_USE_CUDA_GRAPH:
-                # pass
-                recall_host_indices = torch.where(
-                    device_page_table_1 == I32_MAX, page_table_1, -1
-                )   # [q_len, topk]
-                forward_batch.token_to_kv_pool.recall_miss_tokens_extend_cuda_graph(
-                    recall_host_indices, device_page_table_1, layer.layer_id
-                )
-                device_page_table_1 = forward_batch.token_to_kv_pool.host_token_to_device[
-                    layer.layer_id, page_table_1
-                ]
-            else:
-                raise NotImplementedError
-
-            if os.getenv("EXTEND_OFFLOAD_DEBUG"):
-                if device_page_table_1.max().item() >= kv_cache.shape[0]:
-                    raise RuntimeError(
-                        f"{layer.layer_id=} {device_page_table_1.max()=}, some tokens are not in device cache"
-                    )
             q_all = torch.cat([q_nope, q_rope], dim=-1)
-            return self._forward_flashmla_prefill(
-                q_all=q_all,
-                kv_cache=kv_cache,
-                page_table_1=device_page_table_1,
-                sm_scale=layer.scaling,
-                v_head_dim=layer.v_head_dim,
+            dev_cap = forward_batch.token_to_kv_pool.device_pool.size
+            q_len, topk = page_table_1.shape
+            seq_lens_sum = (
+                int(forward_batch.seq_lens_cpu.sum().item())
+                if forward_batch.seq_lens_cpu is not None
+                else q_len * topk
+            )
+
+            def _run_offload_extend_chunk(q_chunk: torch.Tensor, pt_chunk: torch.Tensor) -> torch.Tensor:
+                dev_pt = forward_batch.token_to_kv_pool.host_token_to_device[
+                    layer.layer_id, pt_chunk
+                ]
+
+                if os.getenv("EXTEND_OFFLOAD_DEBUG"):
+                    _device_page_table_1 = torch.where(dev_pt == I32_MAX, -1, dev_pt)
+                    _used_device = torch.zeros(228000, dtype=bool, device=self.device)
+                    _used_device[_device_page_table_1.flatten()] = 1
+                    _used_device = torch.sum(_used_device[:-1])
+
+                    _page_table_1 = torch.where(dev_pt == I32_MAX, pt_chunk, -1)
+                    _used_host = torch.zeros(128000, dtype=bool, device=self.device)
+                    _used_host[_page_table_1.flatten()] = 1
+                    _used_host = torch.sum(_used_host[:-1])
+
+                    _used = _used_host + _used_device
+                    if _used > kv_cache.shape[0]:
+                        raise RuntimeError(
+                            f"{_used.item()=} {_used_host.item()=} {_used_device.item()=} but {kv_cache.shape[0]=}"
+                        )
+                if NSA_USE_CUDA_GRAPH:
+                    if getattr(forward_batch.token_to_kv_pool, "enable_diag_stats", False):
+                        forward_batch.token_to_kv_pool.diag_extend_selected[
+                            layer.layer_id - forward_batch.token_to_kv_pool.start_layer
+                        ] += (pt_chunk >= 0).sum()
+                    recall_host_indices = torch.where(
+                        dev_pt == I32_MAX, pt_chunk, -1
+                    )   # [chunk_q_len, topk]
+                    forward_batch.token_to_kv_pool.recall_miss_tokens_extend_cuda_graph(
+                        recall_host_indices, dev_pt, layer.layer_id
+                    )
+                    dev_pt = forward_batch.token_to_kv_pool.host_token_to_device[
+                        layer.layer_id, pt_chunk
+                    ]
+                else:
+                    raise NotImplementedError
+
+                if os.getenv("EXTEND_OFFLOAD_DEBUG"):
+                    if dev_pt.max().item() >= kv_cache.shape[0]:
+                        raise RuntimeError(
+                            f"{layer.layer_id=} {dev_pt.max()=}, some tokens are not in device cache"
+                        )
+                return self._forward_flashmla_prefill(
+                    q_all=q_chunk,
+                    kv_cache=kv_cache,
+                    page_table_1=dev_pt,
+                    sm_scale=layer.scaling,
+                    v_head_dim=layer.v_head_dim,
+                )
+
+            if min(q_len * topk, seq_lens_sum) <= dev_cap or topk <= 0:
+                return _run_offload_extend_chunk(q_all, page_table_1)
+
+            # Bound per-recall working set (hits + misses <= sub_q * topk <= dev_cap)
+            # so long-context / multi-seq extend chunks never evict their own hits or
+            # overflow device_pool_loc_alloc_buf.
+            sub_q = max(1, dev_cap // topk)
+            return torch.cat(
+                [
+                    _run_offload_extend_chunk(
+                        q_all[start : start + sub_q],
+                        page_table_1[start : start + sub_q],
+                    )
+                    for start in range(0, q_len, sub_q)
+                ],
+                dim=0,
             )
 
         kv_cache = forward_batch.token_to_kv_pool.get_key_buffer(layer.layer_id)
@@ -733,6 +768,9 @@ class NativeSparseAttnBackend(AttentionBackend):
         k_rope: Optional[torch.Tensor] = None,
         topk_indices: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        use_fused_recall = NSA_FUSE_LOGITS_RECALL and (
+            getattr(forward_batch, "_echo_nsa_prefetch_layer", layer.layer_id) == layer.layer_id
+        )
         if k is not None:
             assert v is not None
             if save_kv_cache:
@@ -781,7 +819,7 @@ class NativeSparseAttnBackend(AttentionBackend):
                 layer.layer_id, page_table_1
             ]
             if NSA_USE_CUDA_GRAPH:
-                if NSA_FUSE_LOGITS_RECALL:
+                if use_fused_recall:
                     need_device = device_page_table_1 >= kv_cache.shape[0]
                     recall_host_indices = torch.where(
                         need_device, page_table_1, -1
@@ -791,7 +829,9 @@ class NativeSparseAttnBackend(AttentionBackend):
                     recall_host_indices = torch.where(
                         device_page_table_1 == I32_MAX, page_table_1, -1
                     )   # [q_len, topk]
-                    recall_size = torch.sum(recall_host_indices >= 0).to(torch.int32)
+                    recall_size = forward_batch.token_to_kv_pool.dedup_decode_recall(
+                        recall_host_indices
+                    )
                 # if torch.any(device_page_table_1 == I32_MAX):
                 # print(f"{layer.layer_id=} {recall_size=}", flush=True)
 
@@ -802,7 +842,25 @@ class NativeSparseAttnBackend(AttentionBackend):
                     with open(f'recall-rate/{os.getenv("STAT_RECALL")}-gpu{query_recall_size.device.index}.txt', 'a') as f:
                         print(f"{layer.layer_id=} {metadata.nsa_non_padded=} {query_recall_size=} {query_recall_size/topk=}", file=f)
 
-                if NSA_FUSE_LOGITS_RECALL:
+                if getattr(forward_batch.token_to_kv_pool, "enable_diag_stats", False):
+                    _pool = forward_batch.token_to_kv_pool
+                    _lid = layer.layer_id - _pool.start_layer
+                    _pool.diag_decode_selected[_lid] += (page_table_1 >= 0).sum()
+                    _pool.diag_decode_miss[_lid] += recall_size.to(torch.int64)
+                    if use_fused_recall:
+                        _q_len = page_table_1.size(0)
+                        _pool.diag_decode_prefetch_attempted[_lid] += (
+                            _pool.query_recall_counter[:_q_len]
+                            .to(torch.int64)
+                            .clamp_max(_pool.decode_prefetch_max)
+                            .sum()
+                        )
+                        _pool.diag_decode_prefetch_useful[_lid] += (
+                            (device_page_table_1 >= kv_cache.shape[0])
+                            & (device_page_table_1 < I32_MAX)
+                        ).sum()
+
+                if use_fused_recall:
                     q_len = page_table_1.size(0)
                     forward_batch.token_to_kv_pool.recall_miss_tokens_decode_cuda_graph_with_prefetch(
                         recall_host_indices,
@@ -819,6 +877,7 @@ class NativeSparseAttnBackend(AttentionBackend):
                         recall_size,
                         device_page_table_1,
                         layer.layer_id,
+                        dedup=False,
                     )
             else:
                 recall_host_indices = page_table_1[device_page_table_1 == I32_MAX]
@@ -828,7 +887,7 @@ class NativeSparseAttnBackend(AttentionBackend):
                         recall_host_indices, recall_size, device_page_table_1, layer.layer_id,
                     )
 
-            if not (NSA_USE_CUDA_GRAPH and NSA_FUSE_LOGITS_RECALL):
+            if not (NSA_USE_CUDA_GRAPH and use_fused_recall):
                 device_page_table_1 = forward_batch.token_to_kv_pool.host_token_to_device[
                     layer.layer_id, page_table_1
                 ]
@@ -950,6 +1009,11 @@ class NativeSparseAttnBackend(AttentionBackend):
         logit_cap: float,
         page_size: int,
     ) -> torch.Tensor:
+        if kv_cache.shape[-1] == 656:
+            return self.fp8_sparse_attention(
+                torch.cat([q_nope, q_rope], dim=-1), kv_cache,
+                page_table, sm_scale, v_head_dim,
+            )
         k_rope_cache = kv_cache[:, :, v_head_dim:]
         c_kv_cache = kv_cache[:, :, :v_head_dim]
         qk_rope_dim = k_rope_cache.shape[-1]
@@ -981,6 +1045,10 @@ class NativeSparseAttnBackend(AttentionBackend):
         page_table_1: torch.Tensor,
         sm_scale: float,
     ) -> torch.Tensor:
+        if kv_cache.shape[-1] == 656:
+            return self.fp8_sparse_attention(
+                q_all, kv_cache, page_table_1, sm_scale, v_head_dim,
+            )
         from flash_mla import flash_mla_sparse_fwd
 
         o, _, _ = flash_mla_sparse_fwd(

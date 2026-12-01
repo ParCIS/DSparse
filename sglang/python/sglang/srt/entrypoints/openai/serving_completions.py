@@ -110,6 +110,7 @@ class OpenAIServingCompletion(OpenAIServingBase):
             extra_key=self._compute_extra_key(request),
             priority=request.priority,
             custom_labels=custom_labels,
+            data_parallel_rank=self.extract_data_parallel_rank(raw_request),
         )
 
         return adapted_request, request

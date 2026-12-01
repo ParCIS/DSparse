@@ -46,7 +46,9 @@ def _protect_kernel(
     priority_ptr, 
     protected_index_ptr, 
     fifo_counter_ptr, 
+    topk: tl.constexpr,
     index_stride: tl.constexpr, 
+    priority_len: tl.constexpr,
     BLOCK: tl.constexpr, 
     I32_MAX: tl.constexpr,
 ):
@@ -54,13 +56,15 @@ def _protect_kernel(
     blk = tl.program_id(1)
     
     counter = tl.load(fifo_counter_ptr)
-    offs = bsz * index_stride + blk * BLOCK + tl.arange(0, BLOCK)
-    index = tl.load(protected_index_ptr + offs)
+    cols = blk * BLOCK + tl.arange(0, BLOCK)
+    col_mask = cols < topk
+    offs = bsz * index_stride + cols
+    index = tl.load(protected_index_ptr + offs, mask=col_mask, other=-1)
 
-    # tl.device_assert(index != 0)
     # index == I32_MAX: not in device_pool
-    # index < 0: not selected
-    tl.store(priority_ptr + index, counter, mask=((index < I32_MAX) & (index > 0)))
+    # index <= 0: padding or not selected
+    valid = col_mask & (index > 0) & (index < priority_len)
+    tl.store(priority_ptr + index, counter, mask=valid)
 
 def protect(
     priority: torch.Tensor,                 # [device_pool.size + 1]
@@ -74,7 +78,9 @@ def protect(
         priority,
         protected_index,
         fifo_counter,
+        topk,
         protected_index.stride(0),
+        priority.shape[0],
         BLOCK,
         I32_MAX,
     )
@@ -88,6 +94,8 @@ def _free_update_kernel(
     device_to_host_ptr,
     priority_ptr,
     host_to_device_ptr,
+    device_len: tl.constexpr,
+    host_len: tl.constexpr,
     BLOCK: tl.constexpr,
     I32_MAX: tl.constexpr,
 ):
@@ -97,16 +105,25 @@ def _free_update_kernel(
     mask = offs < free_size
 
     free_index_device = tl.load(device_pool_loc_small_priority_ptr + offs, mask=mask, other=0)
+    valid_dev = mask & (free_index_device > 0) & (free_index_device < device_len)
     tl.device_assert((free_index_device > 0) | (~mask))
-    free_index_host = tl.load(device_to_host_ptr + free_index_device)
+    free_index_host = tl.load(device_to_host_ptr + free_index_device, mask=valid_dev, other=I32_MAX)
     tl.device_assert((free_index_device < I32_MAX) | (~mask))
     tl.device_assert((free_index_host < I32_MAX) | (~mask))
 
-    tl.store(free_index_device_ptr + offs, free_index_device, mask=mask)
-    tl.device_assert((tl.load(priority_ptr + free_index_device) < I32_MAX) | (~mask))  # no double free
-    tl.store(priority_ptr + free_index_device, -1, mask=mask)
-    tl.store(device_to_host_ptr + free_index_device, I32_MAX, mask=mask)
-    tl.store(host_to_device_ptr + free_index_host, I32_MAX, mask=mask)
+    tl.store(free_index_device_ptr + offs, tl.where(valid_dev, free_index_device, 0), mask=mask)
+    tl.device_assert((tl.load(priority_ptr + free_index_device, mask=valid_dev, other=0) < I32_MAX) | (~mask))  # no double free
+    tl.store(priority_ptr + free_index_device, -1, mask=valid_dev)
+    tl.store(device_to_host_ptr + free_index_device, I32_MAX, mask=valid_dev)
+    valid_host = valid_dev & (free_index_host > 0) & (free_index_host < host_len)
+    # Only clear host->device if it still points to the evicted device slot;
+    # prevents a stale eviction from clobbering a newer live mapping.
+    cur_dev = tl.load(host_to_device_ptr + free_index_host, mask=valid_host, other=I32_MAX)
+    tl.store(
+        host_to_device_ptr + free_index_host,
+        I32_MAX,
+        mask=valid_host & (cur_dev == free_index_device),
+    )
         
 def free_update(
     free_size: torch.Tensor,                    # [1], in
@@ -126,41 +143,105 @@ def free_update(
         device_to_host,
         priority,
         host_to_device,
+        device_to_host.shape[0],
+        host_to_device.shape[0] - 1,
         BLOCK,
         I32_MAX,
     )
+
+@triton.jit
+def _update_priority_cuda_graph_kernel(
+    priority_ptr,
+    indices_ptr,
+    count_ptr,
+    fifo_counter_ptr,
+    priority_len: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    count = tl.load(count_ptr).to(tl.int32)
+    counter = tl.load(fifo_counter_ptr)
+    pid = tl.program_id(0)
+    stride = tl.num_programs(0) * BLOCK
+    base = pid * BLOCK
+    while base < count:
+        offs = base + tl.arange(0, BLOCK)
+        mask = offs < count
+        idx = tl.load(indices_ptr + offs, mask=mask, other=0).to(tl.int32)
+        valid = mask & (idx > 0) & (idx < priority_len)
+        tl.store(priority_ptr + idx, counter, mask=valid)
+        base += stride
+
+
+def update_priority_cuda_graph(
+    priority: torch.Tensor,          # [device_pool.size + 1], int32
+    indices: torch.Tensor,           # [device_pool.size], int32
+    count: torch.Tensor,             # [1], int32 device scalar
+    fifo_counter: torch.Tensor,      # [1] or scalar view, int32
+):
+    """Update FIFO priority for only the first `count` allocated device slots.
+
+    Avoids scanning the shared `device_pool_loc_alloc_buf` past `count`, which
+    otherwise leaks stale device indices from previous layers into the current
+    layer's `device_pool_priority` and resurrects free slots as evictable.
+    """
+    BLOCK = 256
+    grid = (min(max(1, triton.cdiv(indices.numel(), BLOCK)), 64),)
+    _update_priority_cuda_graph_kernel[grid](
+        priority,
+        indices,
+        count,
+        fifo_counter,
+        priority.shape[0],
+        BLOCK=BLOCK,
+    )
+
 
 @triton.jit
 def _set_update_kernel(
     loc_ptr,
     device_pool_loc_ptr,
     device_token_to_host_ptr,
-    host_token_to_device_ptr, 
+    host_token_to_device_ptr,
+    need_size_ptr,
+    device_len: tl.constexpr,
+    host_len: tl.constexpr,
+    HAS_NEED_SIZE: tl.constexpr,
 ):
     idx = tl.program_id(0)
+    if HAS_NEED_SIZE:
+        need_size = tl.load(need_size_ptr)
+        if idx >= need_size:
+            return
     loc = tl.load(loc_ptr + idx)
     device_pool_loc = tl.load(device_pool_loc_ptr + idx)
-    if loc == 0:    # capture (device_pool_loc > 0) or padding (device_pool_loc == 0)
-        tl.store(host_token_to_device_ptr + loc, device_pool_loc)
-        if device_pool_loc > 0:
-            tl.store(device_token_to_host_ptr + device_pool_loc, loc)
-    else:
+    if loc == 0:
+        # Keep host_token_to_device[0] == 0 (reserved padding slot invariant).
+        if (device_pool_loc > 0) & (device_pool_loc < device_len):
+            tl.store(device_token_to_host_ptr + device_pool_loc, 0)
+    elif (loc > 0) & (loc < host_len):
         tl.device_assert(device_pool_loc > 0)
-        tl.store(host_token_to_device_ptr + loc, device_pool_loc)
-        tl.store(device_token_to_host_ptr + device_pool_loc, loc)
+        if (device_pool_loc > 0) & (device_pool_loc < device_len):
+            tl.store(host_token_to_device_ptr + loc, device_pool_loc)
+            tl.store(device_token_to_host_ptr + device_pool_loc, loc)
 
 def set_update(
     loc: torch.Tensor,                          # [need_size]
     device_pool_loc: torch.Tensor,              # [device_pool.size]
     device_token_to_host: torch.Tensor,         # [device_pool.size + 1]
-    host_token_to_device: torch.Tensor,         # [host_pool.size + 1]
+    host_token_to_device: torch.Tensor,         # [host_pool_size + 1]
+    need_size: torch.Tensor = None,             # optional [1] int32 device scalar
 ):
     grid = (loc.shape[0],)
+    has_need_size = need_size is not None
     _set_update_kernel[grid](
         loc,
         device_pool_loc,
         device_token_to_host,
         host_token_to_device,
+        need_size if has_need_size else loc,
+        device_token_to_host.shape[0],
+        host_token_to_device.shape[0] - 1,
+        HAS_NEED_SIZE=has_need_size,
     )
 
 
@@ -185,12 +266,12 @@ def _mark_host_need_recall_kernel(
         mask=mask,
         other=-1,
     )
-    valid = mask & (host_idx >= 0) & (host_idx < host_size)
+    valid = mask & (host_idx > 0) & (host_idx < host_size)
     tl.store(host_need_recall_ptr + host_idx, 1, mask=valid)
 
 
 def mark_host_need_recall(
-    host_need_recall: torch.Tensor,             # [host_pool.size + 1]
+    host_need_recall: torch.Tensor,             # [host_pool_size + 1]
     recall_host_indices: torch.Tensor,          # [q_len, topk]
 ):
     # Avoid Tensor.index_put_ here: this path sees duplicate indices and -1
@@ -210,6 +291,103 @@ def mark_host_need_recall(
         host_need_recall.shape[0] - 1,
         BLOCK,
     )
+
+
+@triton.jit
+def _dedup_recall_host_indices_kernel(
+    recall_host_indices_ptr,
+    host_need_recall_ptr,
+    unique_count_ptr,
+    qlen: tl.constexpr,
+    topk: tl.constexpr,
+    stride_q: tl.constexpr,
+    stride_k: tl.constexpr,
+    host_size: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < qlen * topk
+    q_idx = offs // topk
+    k_idx = offs - q_idx * topk
+    elem_ptr = recall_host_indices_ptr + q_idx * stride_q + k_idx * stride_k
+    host_idx = tl.load(elem_ptr, mask=mask, other=-1)
+    valid = mask & (host_idx > 0) & (host_idx < host_size)
+    prev = tl.atomic_xchg(host_need_recall_ptr + host_idx, 1, mask=valid)
+    is_unique = valid & (prev == 0)
+    # Suppress duplicate host indices and any non-positive/OOB sentinel to -1.
+    suppress = mask & (~is_unique) & (host_idx >= 0)
+    tl.store(elem_ptr, -1, mask=suppress)
+    num_unique = tl.sum(is_unique.to(tl.int32), axis=0)
+    if num_unique > 0:
+        tl.atomic_add(unique_count_ptr, num_unique)
+
+
+@triton.jit
+def _clear_host_need_recall_kernel(
+    host_need_recall_ptr,
+    recall_host_indices_ptr,
+    qlen: tl.constexpr,
+    topk: tl.constexpr,
+    stride_q: tl.constexpr,
+    stride_k: tl.constexpr,
+    host_size: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < qlen * topk
+    q_idx = offs // topk
+    k_idx = offs - q_idx * topk
+    host_idx = tl.load(
+        recall_host_indices_ptr + q_idx * stride_q + k_idx * stride_k,
+        mask=mask,
+        other=-1,
+    )
+    valid = mask & (host_idx > 0) & (host_idx < host_size)
+    tl.store(host_need_recall_ptr + host_idx, 0, mask=valid)
+
+
+def dedup_recall_host_indices(
+    recall_host_indices: torch.Tensor,          # [q_len, topk], in & out (int32)
+    host_need_recall: torch.Tensor,             # [host_pool_size + 1], int32 zeroed at rest
+    unique_count: torch.Tensor,                 # [1], int32 out
+) -> torch.Tensor:
+    """Deduplicate host token indices in-place across a decode batch.
+
+    Uses `host_need_recall` (int32, all-zero invariant at rest) with atomic_xchg
+    and immediately clears only the touched entries in O(q_len * topk), keeping
+    CUDA-graph compatibility without scanning the full host pool.
+    """
+    unique_count.fill_(0)
+    qlen, topk = recall_host_indices.shape
+    if qlen * topk == 0:
+        return unique_count[0]
+    BLOCK = 256
+    grid = (triton.cdiv(qlen * topk, BLOCK),)
+    host_size = host_need_recall.shape[0] - 1
+    _dedup_recall_host_indices_kernel[grid](
+        recall_host_indices,
+        host_need_recall,
+        unique_count,
+        qlen,
+        topk,
+        recall_host_indices.stride(0),
+        recall_host_indices.stride(1),
+        host_size,
+        BLOCK,
+    )
+    _clear_host_need_recall_kernel[grid](
+        host_need_recall,
+        recall_host_indices,
+        qlen,
+        topk,
+        recall_host_indices.stride(0),
+        recall_host_indices.stride(1),
+        host_size,
+        BLOCK,
+    )
+    return unique_count[0]
 
 
 @triton.jit
@@ -312,13 +490,13 @@ def _recall_update_kernel(
     qk_rope_head_dim: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    tl.static_assert(kv_lora_rank == 512 and qk_rope_head_dim == 64)
+    tl.static_assert(kv_lora_rank == 512 and (qk_rope_head_dim == 64 or qk_rope_head_dim == 144))
 
     qid = tl.program_id(0)
     blk = tl.program_id(1)
 
     nope_range = tl.arange(0, kv_lora_rank)
-    rope_range = kv_lora_rank + tl.arange(0, qk_rope_head_dim)
+    rope_range = kv_lora_rank + tl.arange(0, (256 if qk_rope_head_dim == 144 else 64))
     total_dim = kv_lora_rank + qk_rope_head_dim
     
     off = qid * recall_host_indices_stride + blk * BLOCK
@@ -345,10 +523,12 @@ def _recall_update_kernel(
             tl.store(host_token_to_device_ptr + host_idx, device_idx)
             tl.store(device_token_to_host_ptr + device_idx, host_idx)
 
-            t_nope = tl.load(layer_host_kv_ptr + host_idx * total_dim + nope_range)
-            tl.store(layer_device_kv_ptr + device_idx * total_dim + nope_range, t_nope)
-            t_rope = tl.load(layer_host_kv_ptr + host_idx * total_dim + rope_range)
-            tl.store(layer_device_kv_ptr + device_idx * total_dim + rope_range, t_rope)
+            host_off = host_idx.to(tl.int64) * total_dim
+            device_off = device_idx.to(tl.int64) * total_dim
+            t_nope = tl.load(layer_host_kv_ptr + host_off + nope_range)
+            tl.store(layer_device_kv_ptr + device_off + nope_range, t_nope)
+            t_rope = tl.load(layer_host_kv_ptr + host_off + rope_range, mask=rope_range < total_dim, other=0)
+            tl.store(layer_device_kv_ptr + device_off + rope_range, t_rope, mask=rope_range < total_dim)
             local_pos += 1
 
 def recall_update(
@@ -362,6 +542,10 @@ def recall_update(
     kv_lora_rank: int,
     qk_rope_head_dim: int,
 ):
+    if layer_device_kv.shape[-1] == 656 and layer_device_kv.element_size() == 1:
+        layer_device_kv = layer_device_kv.view(torch.uint8)
+        layer_host_kv = layer_host_kv.view(torch.uint8)
+        qk_rope_head_dim = 144
     qlen, topk = recall_host_indices.shape
     BLOCK = 32
     grid = (qlen, triton.cdiv(topk, BLOCK))
@@ -406,13 +590,13 @@ def _recall_update_with_prefetch_kernel(
     BLOCK: tl.constexpr,
     I32_MAX: tl.constexpr,
 ):
-    tl.static_assert(kv_lora_rank == 512 and qk_rope_head_dim == 64)
+    tl.static_assert(kv_lora_rank == 512 and (qk_rope_head_dim == 64 or qk_rope_head_dim == 144))
 
     qid = tl.program_id(0)
     blk = tl.program_id(1)
 
     nope_range = tl.arange(0, kv_lora_rank)
-    rope_range = kv_lora_rank + tl.arange(0, qk_rope_head_dim)
+    rope_range = kv_lora_rank + tl.arange(0, (256 if qk_rope_head_dim == 144 else 64))
     total_dim = kv_lora_rank + qk_rope_head_dim
 
     recall_off = qid * recall_host_indices_stride + blk * BLOCK
@@ -465,14 +649,16 @@ def _recall_update_with_prefetch_kernel(
                 )
                 tl.store(layer_device_kv_ptr + device_idx * total_dim + nope_range, t_nope)
                 t_rope = tl.load(
-                    prefetch_kv_buf_ptr + prefetch_base + rope_range * prefetch_dim_stride
+                    prefetch_kv_buf_ptr + prefetch_base + rope_range * prefetch_dim_stride, mask=rope_range < total_dim, other=0
                 )
-                tl.store(layer_device_kv_ptr + device_idx * total_dim + rope_range, t_rope)
+                tl.store(layer_device_kv_ptr + device_idx * total_dim + rope_range, t_rope, mask=rope_range < total_dim)
             else:
-                t_nope = tl.load(layer_host_kv_ptr + host_idx * total_dim + nope_range)
-                tl.store(layer_device_kv_ptr + device_idx * total_dim + nope_range, t_nope)
-                t_rope = tl.load(layer_host_kv_ptr + host_idx * total_dim + rope_range)
-                tl.store(layer_device_kv_ptr + device_idx * total_dim + rope_range, t_rope)
+                host_off = host_idx.to(tl.int64) * total_dim
+                device_off = device_idx.to(tl.int64) * total_dim
+                t_nope = tl.load(layer_host_kv_ptr + host_off + nope_range)
+                tl.store(layer_device_kv_ptr + device_off + nope_range, t_nope)
+                t_rope = tl.load(layer_host_kv_ptr + host_off + rope_range, mask=rope_range < total_dim, other=0)
+                tl.store(layer_device_kv_ptr + device_off + rope_range, t_rope, mask=rope_range < total_dim)
             local_pos += 1
 
 
@@ -491,6 +677,11 @@ def recall_update_with_prefetch(
     kv_lora_rank: int,
     qk_rope_head_dim: int,
 ):
+    if layer_device_kv.shape[-1] == 656 and layer_device_kv.element_size() == 1:
+        layer_device_kv = layer_device_kv.view(torch.uint8)
+        layer_host_kv = layer_host_kv.view(torch.uint8)
+        qk_rope_head_dim = 144
+        prefetch_kv_buf = prefetch_kv_buf.view(torch.uint8)
     qlen, topk = recall_host_indices.shape
     BLOCK = 32
     grid = (qlen, triton.cdiv(topk, BLOCK))
@@ -584,10 +775,10 @@ def _recall_update_extend_kernel(
     qk_rope_head_dim: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    tl.static_assert(kv_lora_rank == 512 and qk_rope_head_dim == 64)
+    tl.static_assert(kv_lora_rank == 512 and (qk_rope_head_dim == 64 or qk_rope_head_dim == 144))
 
     nope_range = tl.arange(0, kv_lora_rank)
-    rope_range = kv_lora_rank + tl.arange(0, qk_rope_head_dim)
+    rope_range = kv_lora_rank + tl.arange(0, (256 if qk_rope_head_dim == 144 else 64))
     total_dim = kv_lora_rank + qk_rope_head_dim
 
     tid = tl.program_id(0)
@@ -602,10 +793,12 @@ def _recall_update_extend_kernel(
                 tl.store(host_token_to_device_ptr + host_idx, device_idx)
                 tl.store(device_token_to_host_ptr + device_idx, host_idx)
 
-                t_nope = tl.load(layer_host_kv_ptr + host_idx * total_dim + nope_range)
-                tl.store(layer_device_kv_ptr + device_idx * total_dim + nope_range, t_nope)
-                t_rope = tl.load(layer_host_kv_ptr + host_idx * total_dim + rope_range)
-                tl.store(layer_device_kv_ptr + device_idx * total_dim + rope_range, t_rope)
+                host_off = host_idx.to(tl.int64) * total_dim
+                device_off = device_idx.to(tl.int64) * total_dim
+                t_nope = tl.load(layer_host_kv_ptr + host_off + nope_range)
+                tl.store(layer_device_kv_ptr + device_off + nope_range, t_nope)
+                t_rope = tl.load(layer_host_kv_ptr + host_off + rope_range, mask=rope_range < total_dim, other=0)
+                tl.store(layer_device_kv_ptr + device_off + rope_range, t_rope, mask=rope_range < total_dim)
 
 
 def recall_update_extend(
@@ -619,6 +812,10 @@ def recall_update_extend(
     kv_lora_rank: int,
     qk_rope_head_dim: int,
 ):
+    if layer_device_kv.shape[-1] == 656 and layer_device_kv.element_size() == 1:
+        layer_device_kv = layer_device_kv.view(torch.uint8)
+        layer_host_kv = layer_host_kv.view(torch.uint8)
+        qk_rope_head_dim = 144
     host_size, = host_need_recall.shape
     BLOCK = 256
     grid = (triton.cdiv(host_size, BLOCK),)
