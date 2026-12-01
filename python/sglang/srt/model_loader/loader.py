@@ -551,6 +551,8 @@ class DefaultModelLoader(BaseModelLoader):
             weight_loader_drop_cache_after_load = (
                 server_args.weight_loader_drop_cache_after_load
             )
+            # Consumed by load_model() for deferred page-cache eviction.
+            self._weight_files = hf_weights_files
 
             if self.load_config.load_format == LoadFormat.FASTSAFETENSORS:
                 weights_iterator = fastsafetensors_weights_iterator(
@@ -742,6 +744,26 @@ class DefaultModelLoader(BaseModelLoader):
 
             self.load_weights_and_postprocess(
                 model, self._get_all_weights(model_config, model), target_device
+            )
+
+        # Evict the page cache only after the whole load (including
+        # process_weights_after_loading) has finished reading the mmap
+        # views: evicting mid-load turns the remaining reads into 4 KiB
+        # page faults and can slow a large checkpoint by an order of
+        # magnitude.
+        server_args = get_global_server_args()
+        if server_args.weight_loader_drop_cache_after_load and getattr(
+            self, "_weight_files", None
+        ):
+            from sglang.srt.model_loader.weight_utils import (
+                _drop_file_cache_after_load,
+            )
+
+            for st_file in self._weight_files:
+                _drop_file_cache_after_load(st_file)
+            logger.info(
+                "Dropped page cache for %d checkpoint shard(s) after load.",
+                len(self._weight_files),
             )
 
         self.counter_after_loading_weights = time.perf_counter()

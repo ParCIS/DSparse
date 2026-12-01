@@ -53,7 +53,11 @@ __global__ void fused_store_indexer_cache(const __grid_constant__ FusedStoreCach
 
   // prefetch the index
   const auto index = static_cast<const IndicesT*>(indices)[global_wid];
-  // always load the value from input (don't store if invalid)
+  if (index < 0) {
+    PDLTriggerSecondary<kUsePDL>();
+    return;
+  }
+  // Quantize and store the owner rows only.
   using KeyT2 = packed_t<KeyT>;
   using InStorage = AlignedVector<KeyT2, 2>;
   using OutStorage = AlignedVector<fp8x2_e4m3_t, 2>;

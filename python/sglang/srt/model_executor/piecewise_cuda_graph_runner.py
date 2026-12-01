@@ -170,6 +170,12 @@ class PiecewiseCudaGraphRunner:
         self.dp_size = model_runner.server_args.dp_size
         self.pp_size = model_runner.server_args.pp_size
 
+        if model_runner.server_args.enable_dsa_cache:
+            raise RuntimeError(
+                "DSA Cache distributed Prefill is eager and must not "
+                "construct PiecewiseCudaGraphRunner"
+            )
+
         self.attn_tp_size = get_attention_tp_size()
         self.attn_tp_rank = get_attention_tp_rank()
 

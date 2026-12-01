@@ -24,6 +24,12 @@ class HybridAttnBackend(AttentionBackend):
         self.data_type = model_runner.kv_cache_dtype
         self.token_to_kv_pool = model_runner.token_to_kv_pool
         self.req_to_token_pool = model_runner.req_to_token_pool
+        # With DSA Cache enabled, EXTEND batches also run on the DSA Cache
+        # backend, which owns the query-owner plan and five-stage distributed
+        # prefill executor.
+        self.dsa_distributed_prefill = bool(model_runner.server_args.enable_dsa_cache)
+        # The decode backend owns the five-stage distributed Prefill executor.
+        self.dist_prefill_host = self.decode_backend
 
     def _select_backend(self, forward_mode: ForwardMode) -> AttentionBackend:
         """
@@ -38,7 +44,7 @@ class HybridAttnBackend(AttentionBackend):
         Note:
             - decode_or_idle: Always uses decode backend
             - target_verify or draft_extend: Uses decode backend if speculative_attention_mode is "decode", otherwise prefill backend
-            - prefill: Always uses prefill backend
+            - prefill: Always uses prefill backend, except distributed DSA prefill which routes to the decode backend
         """
         if forward_mode.is_decode_or_idle():
             return self.decode_backend
@@ -48,8 +54,45 @@ class HybridAttnBackend(AttentionBackend):
                 if self.model_runner.server_args.speculative_attention_mode == "decode"
                 else self.prefill_backend
             )
+        elif self.dsa_distributed_prefill:
+            return self.decode_backend
         else:
             return self.prefill_backend
+
+    def uses_mha(self, forward_mode: ForwardMode) -> bool:
+        """Return the active backend's DSA query layout for this forward."""
+
+        return self._select_backend(forward_mode).use_mha
+
+    @property
+    def distributed_prefill_owned_rows(self) -> slice:
+        """Delegate the distributed prefill plan's owned-row slice to the model."""
+
+        return self.decode_backend.distributed_prefill_owned_rows
+
+    @property
+    def distributed_prefill_full_q(self) -> Optional[torch.Tensor]:
+        """Delegate the pre-allocated distributed Prefill full_q buffer."""
+
+        return getattr(self.decode_backend, "distributed_prefill_full_q", None)
+
+    @property
+    def decode_full_q(self) -> Optional[torch.Tensor]:
+        """Delegate the pre-allocated Decode bucket full_q buffer."""
+
+        return getattr(self.decode_backend, "decode_full_q", None)
+
+    def prepare_distributed_prefill_indexer(
+        self,
+        indexer,
+        x: torch.Tensor,
+        q_lora: torch.Tensor,
+        positions: torch.Tensor,
+        layer_id: int,
+    ) -> None:
+        self.decode_backend.prepare_distributed_prefill_indexer(
+            indexer, x, q_lora, positions, layer_id
+        )
 
     def init_forward_metadata_out_graph(
         self,
@@ -63,6 +106,10 @@ class HybridAttnBackend(AttentionBackend):
         backend = self._select_backend(forward_batch.forward_mode)
         backend.init_forward_metadata(forward_batch)
 
+    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
+        backend = self._select_backend(forward_batch.forward_mode)
+        backend.init_forward_metadata_in_graph(forward_batch)
+
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
         self.decode_backend.init_cuda_graph_state(max_bs, max_num_tokens)
         if (
@@ -75,6 +122,9 @@ class HybridAttnBackend(AttentionBackend):
 
     def get_cuda_graph_seq_len_fill_value(self):
         return self.decode_backend.get_cuda_graph_seq_len_fill_value()
+
+    def on_after_cuda_graph_warmup(self):
+        self.decode_backend.on_after_cuda_graph_warmup()
 
     def forward(
         self,
@@ -138,6 +188,9 @@ class HybridAttnBackend(AttentionBackend):
     ) -> Optional[BaseIndexerMetadata]:
         backend = self._select_backend(forward_batch.forward_mode)
         return backend.get_indexer_metadata(layer_id, forward_batch)
+
+    def score_indexer(self, *args, **kwargs):
+        return self.decode_backend.score_indexer(*args, **kwargs)
 
     def forward(
         self,

@@ -124,7 +124,15 @@ class RadixAttention(nn.Module):
             else:
                 k = k.view(-1, self.tp_k_head_num, self.v_head_dim)
 
-        if forward_batch.forward_mode.is_extend() and get_forward_context() is not None:
+        backend = get_attn_backend()
+        # Production distributed DSA Prefill is eager; do not route its
+        # rank-owned query layout through the generic piecewise split op.
+        dsa_distributed = forward_batch.forward_mode.is_extend() and getattr(
+            backend, "dsa_distributed_prefill", False
+        )
+        if not dsa_distributed and (
+            forward_batch.forward_mode.is_extend() and get_forward_context() is not None
+        ):
             if self.qk_head_dim != self.v_head_dim:
                 output = q.new_empty((q.shape[0], self.tp_q_head_num * self.v_head_dim))
             else:
@@ -138,16 +146,15 @@ class RadixAttention(nn.Module):
                     q, k, v, output, save_kv_cache, self.layer_id, **kwargs
                 )
             return output
-        else:
-            return get_attn_backend().forward(
-                q,
-                k,
-                v,
-                self,
-                forward_batch,
-                save_kv_cache,
-                **kwargs,
-            )
+        return backend.forward(
+            q,
+            k,
+            v,
+            self,
+            forward_batch,
+            save_kv_cache,
+            **kwargs,
+        )
 
 
 @register_custom_op(mutates_args=["output"])
@@ -169,6 +176,7 @@ def unified_attention_with_output(
     is_neox: Optional[bool] = None,
     llama_4_scaling: Optional[torch.Tensor] = None,
     topk_indices: Optional[torch.Tensor] = None,
+    reuse_selection: Optional[bool] = None,
 ) -> None:
     context = get_forward_context()
     forward_batch = context.forward_batch
@@ -204,6 +212,8 @@ def unified_attention_with_output(
         kwargs["llama_4_scaling"] = llama_4_scaling
     if topk_indices is not None:
         kwargs["topk_indices"] = topk_indices[:real_num_tokens]
+    if reuse_selection is not None:
+        kwargs["reuse_selection"] = reuse_selection
 
     original_out_cache_loc = forward_batch.out_cache_loc
     # Keep the original ForwardBatch object and only narrow cache locations for

@@ -138,6 +138,213 @@ class DeepseekMLAForwardMixin:
             get_global_server_args().flashinfer_mla_disable_ragged
         )
 
+    def _dsa_cache_distributed_prefill(
+        self: DeepseekV2AttentionMLA, forward_batch: ForwardBatch
+    ) -> bool:
+        """True for EXTEND batches routed through the distributed path.
+
+        The backend carries the query-owner plan; the model's job per layer is
+        the absorbed full-head Q (576-wide) for its owned rows — distributed prefill
+        attends the packed full KV exactly like Decode, plus the row-local owner scores.
+        """
+
+        return self.enable_dsa_cache and forward_batch.forward_mode.is_extend()
+
+    def _masked_grouped_q_absorb(
+        self: DeepseekV2AttentionMLA,
+        q_nope: torch.Tensor,
+        w_kc: torch.Tensor,
+        w_scale_k: torch.Tensor,
+        num_heads: int,
+    ) -> torch.Tensor:
+        """Absorb masked-grouped fp8 Q heads against a kc weight (deep_gemm)."""
+
+        (
+            q_value,
+            q_scale,
+            masked_m,
+            expected_m,
+            aligned_m,
+        ) = per_token_group_quant_mla_deep_gemm_masked_fp8(q_nope.transpose(0, 1))
+        output = q_nope.new_empty((num_heads, aligned_m, self.kv_lora_rank))
+        deep_gemm_wrapper.grouped_gemm_nt_f8f8bf16_masked(
+            (q_value, q_scale),
+            (w_kc, w_scale_k),
+            output,
+            masked_m,
+            expected_m,
+        )
+        return output[:, :expected_m]
+
+    def _project_dsa_cache_full_q_nope(
+        self: DeepseekV2AttentionMLA,
+        q_nope: torch.Tensor,
+        zero_allocator: BumpAllocator,
+        *,
+        out_nope: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Absorb all checkpoint-ordered Q heads with replicated production W.
+
+        Returns a ``[num_heads, rows, kv_lora_rank]`` tensor (or view) so the
+        caller's ``.transpose(0, 1)`` yields ``[rows, num_heads, kv_lora_rank]``.
+        When ``out_nope`` (shape ``[rows, num_heads, kv_lora_rank]``) is
+        supplied, the BF16 path writes directly into ``out_nope`` via strided
+        ``torch.bmm``, eliminating both intermediate allocation and the later
+        ``torch.cat`` / ``.copy_`` into ``full_q``.
+        """
+
+        if self.w_kc_full is None:
+            raise RuntimeError("DSA Cache full w_kc was not initialized")
+        if q_nope.size(0) == 0:
+            if out_nope is not None:
+                return out_nope.transpose(0, 1)
+            return q_nope.new_empty((self.num_heads, 0, self.kv_lora_rank))
+        q_heads_first = q_nope.transpose(0, 1)
+        if self.use_deep_gemm_bmm:
+            res = self._masked_grouped_q_absorb(
+                q_nope, self.w_kc_full, self.w_scale_k_full, self.num_heads
+            )
+            if out_nope is not None:
+                out_nope.copy_(res.transpose(0, 1))
+                return out_nope.transpose(0, 1)
+            return res
+        if self.w_kc_full.dtype == torch.float8_e4m3fn:
+            world_size = self.num_heads // self.num_local_heads
+            outputs = []
+            for shard in range(world_size):
+                begin = shard * self.num_local_heads
+                end = begin + self.num_local_heads
+                q_value, q_scale = per_tensor_quant_mla_fp8(
+                    q_heads_first[begin:end],
+                    (
+                        torch.zeros((1,), dtype=torch.float32, device=q_nope.device)
+                        if _is_cublas_ge_129
+                        else zero_allocator.allocate(1)
+                    ),
+                )
+                outputs.append(
+                    bmm_fp8(
+                        q_value,
+                        self.w_kc_full[begin:end],
+                        q_scale,
+                        self.w_scale_full[shard, :1],
+                        torch.bfloat16,
+                    )
+                )
+            res = torch.cat(outputs, dim=0)
+            if out_nope is not None:
+                out_nope.copy_(res.transpose(0, 1))
+                return out_nope.transpose(0, 1)
+            return res
+        if out_nope is not None:
+            out_heads_first = out_nope.transpose(0, 1)
+            torch.bmm(q_heads_first, self.w_kc_full, out=out_heads_first)
+            return out_heads_first
+        return torch.bmm(q_heads_first, self.w_kc_full)
+
+    def _project_dsa_cache_full_v(
+        self: DeepseekV2AttentionMLA,
+        attn_output: torch.Tensor,
+        zero_allocator: BumpAllocator | None = None,
+        *,
+        heads_first_out: bool = False,
+        out_buf: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """One full ``W_vc`` over all checkpoint-ordered heads.
+
+        Query-owned distributed-prefill rows arrive as BF16 ``[rows, H_Q, 512]``
+        full-head attention output. When ``heads_first_out=True``, returns BF16
+        ``[H_Q, rows, D_OUT]`` (writing into ``out_buf`` when provided) so
+        ``exchange_prefill_output`` packs directly into the static A2A send
+        buffer in a single pass instead of transposing twice.
+        """
+
+        if getattr(self, "_dsa_tp_head_parallel", False):
+            local_out = attn_output[:, : self.num_local_heads, :]
+            heads_first = local_out.transpose(0, 1)
+            if heads_first_out:
+                if out_buf is not None:
+                    local_buf = out_buf[: self.num_local_heads]
+                    torch.bmm(heads_first, self.w_vc, out=local_buf)
+                    return local_buf
+                return torch.bmm(heads_first, self.w_vc)
+            projected = torch.empty(
+                (local_out.shape[0], self.num_local_heads, self.v_head_dim),
+                dtype=local_out.dtype,
+                device=local_out.device,
+            )
+            torch.bmm(heads_first, self.w_vc, out=projected.transpose(0, 1))
+            return projected
+
+        if self.w_vc_full is None:
+            raise RuntimeError("DSA Cache full w_vc was not initialized")
+        heads_first = attn_output.transpose(0, 1)
+        if self.use_deep_gemm_bmm:
+            (
+                attn_output_val,
+                attn_output_scale,
+                masked_m,
+                expected_m,
+                aligned_m,
+            ) = per_token_group_quant_mla_deep_gemm_masked_fp8(heads_first)
+            projected = attn_output.new_empty(
+                (self.num_heads, aligned_m, self.v_head_dim)
+            )
+            deep_gemm_wrapper.grouped_gemm_nt_f8f8bf16_masked(
+                (attn_output_val, attn_output_scale),
+                (self.w_vc_full, self.w_scale_v_full),
+                projected,
+                masked_m,
+                expected_m,
+            )
+            sliced = projected[:, :expected_m, :]
+            return sliced if heads_first_out else sliced.transpose(0, 1).contiguous()
+        if self.w_vc_full.dtype == torch.float8_e4m3fn:
+            world_size = self.num_heads // self.num_local_heads
+            outputs = []
+            for shard in range(world_size):
+                begin = shard * self.num_local_heads
+                end = begin + self.num_local_heads
+                value, scale = per_tensor_quant_mla_fp8(
+                    heads_first[begin:end],
+                    (
+                        torch.zeros(
+                            (1,), dtype=torch.float32, device=attn_output.device
+                        )
+                        if _is_cublas_ge_129 or zero_allocator is None
+                        else zero_allocator.allocate(1)
+                    ),
+                )
+                outputs.append(
+                    bmm_fp8(
+                        value,
+                        self.w_vc_full[begin:end],
+                        scale,
+                        self.w_scale_vc_scalar_full[shard, :1],
+                        torch.bfloat16,
+                    )
+                )
+            merged = torch.cat(outputs, dim=0)
+            return merged if heads_first_out else merged.transpose(0, 1).contiguous()
+        if heads_first_out:
+            if out_buf is not None:
+                torch.bmm(heads_first, self.w_vc_full, out=out_buf)
+                return out_buf
+            return torch.bmm(heads_first, self.w_vc_full)
+        projected = torch.empty(
+            (attn_output.shape[0], self.num_heads, self.v_head_dim),
+            dtype=attn_output.dtype,
+            device=attn_output.device,
+        )
+        torch.bmm(
+            heads_first,
+            self.w_vc_full,
+            out=projected.transpose(0, 1),
+        )
+        return projected
+
+    _project_dsa_cache_full_v._supports_heads_first_out = True
+
     def forward_absorb_prepare(
         self: DeepseekV2AttentionMLA,
         positions: torch.Tensor,
@@ -151,6 +358,19 @@ class DeepseekMLAForwardMixin:
 
         q_lora = None
         topk_indices = None
+        dsa_cache_decode = (
+            self.enable_dsa_cache and forward_batch.forward_mode.is_decode_or_idle()
+        )
+        dsa_cache_distributed_prefill = self._dsa_cache_distributed_prefill(
+            forward_batch
+        )
+        if dsa_cache_distributed_prefill and is_kv_b_lora_active(self):
+            raise ValueError("kv_b LoRA is incompatible with distributed DSA prefill")
+        owned_rows = (
+            get_attn_backend().distributed_prefill_owned_rows
+            if dsa_cache_distributed_prefill
+            else None
+        )
         if self.q_lora_rank is not None:
             q, latent_cache = (
                 get_attn_tp_context()
@@ -161,9 +381,15 @@ class DeepseekMLAForwardMixin:
                 )
             )
             k_nope = latent_cache[..., : self.kv_lora_rank]
-
-            # overlap qk norm
-            if self.alt_stream is not None and get_is_capture_mode():
+            if dsa_cache_distributed_prefill:
+                # Distributed prefill only stages & quantizes this rank's owned
+                # rows; avoid computing kv_a_layernorm over non-owned rows.
+                q = self.q_a_layernorm(q)
+                k_nope = k_nope[owned_rows]
+                if k_nope.size(0) > 0:
+                    k_nope = self.kv_a_layernorm(k_nope)
+            elif self.alt_stream is not None and get_is_capture_mode():
+                # overlap qk norm
                 current_stream = torch.cuda.current_stream()
                 self.alt_stream.wait_stream(current_stream)
                 q = self.q_a_layernorm(q)
@@ -234,64 +460,113 @@ class DeepseekMLAForwardMixin:
                 if q_lora is None:
                     q_lora = q
 
-            # overlap q_b_proj and indexer during decode
+            def score_or_reuse_indexer():
+                # Shared skip_topk layers have no Indexer weights in the
+                # checkpoint, so they must reuse the carried selection; only
+                # the nextn layer may score when no prior selection exists.
+                # Do NOT widen this to `or prev_topk_indices is None`: that
+                # recomputes with an uninitialized indexer whenever
+                # cross-layer propagation is unavailable (e.g. the TBO op
+                # path drops topk_indices), reintroducing >index_topk
+                # garbling.  The is_nextn clause is the sole intentional
+                # fallback (layer 78 has its own weights).
+                if self.skip_topk and not (self.is_nextn and prev_topk_indices is None):
+                    if dsa_cache_distributed_prefill:
+                        # Native skip layers reuse the workspace owner TopK
+                        # (reuse_selection); no carried selection crosses layers.
+                        return None
+                    return (
+                        prev_topk_indices
+                        if dsa_cache_decode
+                        else maybe_capture_indexer_topk(
+                            self.layer_id, prev_topk_indices
+                        )
+                    )
+                if dsa_cache_decode:
+                    return get_attn_backend().score_indexer(
+                        self.indexer,
+                        hidden_states,
+                        q_lora,
+                        positions,
+                        forward_batch,
+                        self.layer_id,
+                    )
+                if dsa_cache_distributed_prefill:
+                    backend = get_attn_backend()
+                    backend.prepare_distributed_prefill_indexer(
+                        self.indexer,
+                        hidden_states,
+                        q_lora,
+                        positions,
+                        self.layer_id,
+                    )
+                    return None
+                return self.indexer(
+                    x=hidden_states,
+                    q_lora=q_lora,
+                    positions=positions,
+                    forward_batch=forward_batch,
+                    layer_id=self.layer_id,
+                )
+
+            # overlap q_b_proj and indexer during decode (skip alt_stream sync
+            # when skip_topk reuses the previous layer's selection with no GPU work)
             if (
                 self.alt_stream is not None
                 and get_is_capture_mode()
                 and forward_batch.forward_mode.is_decode_or_idle()
                 and q_lora is not None
+                and not (self.skip_topk and not (self.is_nextn and prev_topk_indices is None))
             ):
                 current_stream = torch.cuda.current_stream()
                 self.alt_stream.wait_stream(current_stream)
                 with torch.cuda.stream(self.alt_stream):
                     k_nope = k_nope.unsqueeze(1)
-                    q = self.q_b_proj(q)[0].view(
-                        -1, self.num_local_heads, self.qk_head_dim
-                    )
-                # skip_topk (shared) layers carry no indexer weights in the
-                # checkpoint, so they must reuse the carried topk and never run
-                # the indexer. Do NOT widen this to `or prev_topk_indices is
-                # None` (the upstream gate): that recomputes with an
-                # uninitialized indexer whenever cross-layer propagation is
-                # unavailable (e.g. the TBO op path drops topk_indices),
-                # reintroducing the >index_topk garbling. The is_nextn clause is
-                # the sole intentional fallback (layer 78 has its own weights).
-                if not self.skip_topk or (self.is_nextn and prev_topk_indices is None):
-                    topk_indices = self.indexer(
-                        x=hidden_states,
-                        q_lora=q_lora,
-                        positions=positions,
-                        forward_batch=forward_batch,
-                        layer_id=self.layer_id,
-                    )
-                else:
-                    # skip_topk reuses prev layer's indices; mirror into this
-                    # layer's slot so the captured buffer matches what's used.
-                    topk_indices = maybe_capture_indexer_topk(
-                        self.layer_id, prev_topk_indices
-                    )
+                    if dsa_cache_decode and not getattr(
+                        self, "_dsa_tp_head_parallel", False
+                    ):
+                        q_proj = (
+                            self.q_b_proj
+                            if self.q_b_proj_full is None
+                            else self.q_b_proj_full
+                        )
+                        q = q_proj(q)[0].view(-1, self.num_heads, self.qk_head_dim)
+                    else:
+                        q = self.q_b_proj(q)[0].view(
+                            -1, self.num_local_heads, self.qk_head_dim
+                        )
+                topk_indices = score_or_reuse_indexer()
                 current_stream.wait_stream(self.alt_stream)
             else:
                 k_nope = k_nope.unsqueeze(1)
-                q = self.q_b_proj(q)[0].view(-1, self.num_local_heads, self.qk_head_dim)
+                tp_hp = getattr(self, "_dsa_tp_head_parallel", False)
+                if dsa_cache_decode and not tp_hp:
+                    q_proj = (
+                        self.q_b_proj
+                        if self.q_b_proj_full is None
+                        else self.q_b_proj_full
+                    )
+                    q = q_proj(q)[0].view(-1, self.num_heads, self.qk_head_dim)
+                elif dsa_cache_distributed_prefill and not tp_hp:
+                    # Raw full-Q for this rank's owned query rows only; the
+                    # backend's plan owns the row interval.  Ragged chunks can
+                    # leave a rank with zero rows — keep explicit shapes so
+                    # empty views stay unambiguous.
+                    q_rows = q[owned_rows]
+                    q_proj = (
+                        self.q_b_proj
+                        if self.q_b_proj_full is None
+                        else self.q_b_proj_full
+                    )
+                    q = q_proj(q_rows)[0].view(
+                        q_rows.size(0), self.num_heads, self.qk_head_dim
+                    )
+                else:
+                    q = self.q_b_proj(q)[0].view(
+                        -1, self.num_local_heads, self.qk_head_dim
+                    )
                 if q_lora is not None:
-                    # See the skip_topk note above: shared layers have no
-                    # indexer weights, so this gate must not fall back to
-                    # computing when prev_topk_indices is None.
-                    if not self.skip_topk or (
-                        self.is_nextn and prev_topk_indices is None
-                    ):
-                        topk_indices = self.indexer(
-                            x=hidden_states,
-                            q_lora=q_lora,
-                            positions=positions,
-                            forward_batch=forward_batch,
-                            layer_id=self.layer_id,
-                        )
-                    else:
-                        topk_indices = maybe_capture_indexer_topk(
-                            self.layer_id, prev_topk_indices
-                        )
+                    topk_indices = score_or_reuse_indexer()
         else:
             q = self.q_proj(hidden_states)[0].view(
                 -1, self.num_local_heads, self.qk_head_dim
@@ -301,7 +576,14 @@ class DeepseekMLAForwardMixin:
             k_nope = self.kv_a_layernorm(k_nope).unsqueeze(1)
 
         q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
-        k_pe = latent_cache[..., self.kv_lora_rank :].unsqueeze(1)
+        if dsa_cache_distributed_prefill:
+            k_pe = latent_cache[owned_rows, self.kv_lora_rank :].unsqueeze(1)
+            if self.rotary_emb is not None and owned_rows.stop > owned_rows.start:
+                # Single RoPE call over this rank's owned Q and K rows only
+                # (eliminates 50% Q-RoPE and 93.75% K-RoPE redundancy).
+                q_pe, k_pe = self.rotary_emb(positions[owned_rows], q_pe, k_pe)
+        else:
+            k_pe = latent_cache[..., self.kv_lora_rank :].unsqueeze(1)
 
         _kvb_q = None
         if _SGLANG_EXPERIMENTAL_LORA_OPTI:
@@ -312,25 +594,30 @@ class DeepseekMLAForwardMixin:
 
             _kvb_q = kv_b_lora_q_prepare(self, q_nope)
 
-        if self.use_deep_gemm_bmm:
-            (
-                q_nope_val,
-                q_nope_scale,
-                masked_m,
-                expected_m,
-                aligned_m,
-            ) = per_token_group_quant_mla_deep_gemm_masked_fp8(q_nope.transpose(0, 1))
-            q_nope_out = q_nope.new_empty(
-                (self.num_local_heads, aligned_m, self.kv_lora_rank)
+        if (dsa_cache_decode or dsa_cache_distributed_prefill) and not getattr(
+            self, "_dsa_tp_head_parallel", False
+        ):
+            # Both DSA Cache paths attend with the absorbed full-head Q
+            # (q[H, 576] = cat(q_nope @ W_kc_full, q_rope) against the packed
+            # 656B KV); write absorbed Q_nope directly into the pre-allocated
+            # full_q buffer when LoRA correction is inactive.
+            out_nope = None
+            if not _SGLANG_EXPERIMENTAL_LORA_OPTI and not is_kv_b_lora_active(self):
+                backend = get_attn_backend()
+                target_full_q = (
+                    backend.distributed_prefill_full_q
+                    if dsa_cache_distributed_prefill
+                    else backend.decode_full_q
+                )
+                if target_full_q is not None and target_full_q.size(0) == q_nope.size(0):
+                    out_nope = target_full_q[:, :, : self.kv_lora_rank]
+            q_nope_out = self._project_dsa_cache_full_q_nope(
+                q_nope, zero_allocator, out_nope=out_nope
             )
-            deep_gemm_wrapper.grouped_gemm_nt_f8f8bf16_masked(
-                (q_nope_val, q_nope_scale),
-                (self.w_kc, self.w_scale_k),
-                q_nope_out,
-                masked_m,
-                expected_m,
+        elif self.use_deep_gemm_bmm:
+            q_nope_out = self._masked_grouped_q_absorb(
+                q_nope, self.w_kc, self.w_scale_k, self.num_local_heads
             )
-            q_nope_out = q_nope_out[:, :expected_m, :]
         elif _is_hip:
             # TODO(haishaw): add bmm_fp8 to ROCm
             if _use_aiter_gfx95 and self.w_kc.dtype == torch.uint8:
@@ -408,6 +695,7 @@ class DeepseekMLAForwardMixin:
         skip_rope_for_aiter_fused_mla = self._skip_rope_for_aiter_fused_mla()
         if (
             self.rotary_emb is not None
+            and not dsa_cache_distributed_prefill
             and (not self._fuse_rope_for_trtllm_mla(forward_batch))
             and (not skip_rope_for_dsa_tilelang_fused)
             and (not skip_rope_for_aiter_fused_mla)
@@ -446,8 +734,48 @@ class DeepseekMLAForwardMixin:
         llama_4_scaling,
     ):
         save_kv_cache = True
+        dsa_cache_distributed_prefill = self._dsa_cache_distributed_prefill(
+            forward_batch
+        )
 
-        if self.current_attention_backend in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS:
+        if dsa_cache_distributed_prefill:
+            # Distributed prefill: forward the absorbed roped full-head Q for
+            # this rank's owned rows using the pre-allocated full_q buffer
+            # (eliminating per-layer torch.cat allocations).
+            if llama_4_scaling is not None:
+                raise ValueError(
+                    "llama_4_scaling is unsupported with distributed DSA prefill"
+                )
+            full_q = get_attn_backend().distributed_prefill_full_q
+            if getattr(self, "_dsa_tp_head_parallel", False):
+                full_q.zero_()
+                if q_nope_out.size(0) > 0:
+                    full_q[:, : self.num_local_heads, : self.kv_lora_rank].copy_(
+                        q_nope_out
+                    )
+                    full_q[:, : self.num_local_heads, self.kv_lora_rank :].copy_(q_pe)
+                q_input = full_q
+            elif (
+                full_q is not None
+                and full_q.size(0) == q_nope_out.size(0)
+                and q_nope_out.data_ptr() == full_q.data_ptr()
+            ):
+                if q_pe.size(0) > 0:
+                    full_q[:, :, self.kv_lora_rank :].copy_(q_pe)
+                q_input = full_q
+            else:
+                q_input = torch.cat([q_nope_out, q_pe], dim=-1)
+            attn_output = self.attn_mqa(
+                q_input,
+                k_nope,
+                k_nope,
+                forward_batch,
+                q_rope=q_pe,
+                k_rope=k_pe,
+                reuse_selection=bool(self.skip_topk),
+                total_tokens=positions.size(0),
+            )
+        elif self.current_attention_backend in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS:
             if self._skip_rope_for_dsa_tilelang_fused() and self.rotary_emb is not None:
                 cos = self.rotary_emb.cos_cache
                 sin = self.rotary_emb.sin_cache
@@ -519,6 +847,8 @@ class DeepseekMLAForwardMixin:
                     )
             else:
                 extra_args = {}
+                if self.current_attention_backend == "dsa_cache":
+                    extra_args["reuse_selection"] = bool(self.skip_topk)
                 if self._fuse_rope_for_trtllm_mla(forward_batch):
                     extra_args = {
                         "cos_sin_cache": self.rotary_emb.cos_sin_cache,
@@ -580,7 +910,12 @@ class DeepseekMLAForwardMixin:
                 save_kv_cache=save_kv_cache,
                 **(dict(topk_indices=topk_indices) if topk_indices is not None else {}),
             )
-        attn_output = attn_output.view(-1, self.num_local_heads, self.kv_lora_rank)
+        if dsa_cache_distributed_prefill:
+            # Stage 5 already applied the replicated full W_vc; the A2A
+            # returned this rank's head shard for every query row.
+            attn_output = attn_output.view(-1, self.num_local_heads, self.v_head_dim)
+        else:
+            attn_output = attn_output.view(-1, self.num_local_heads, self.kv_lora_rank)
 
         _kvb_v = None
         if _SGLANG_EXPERIMENTAL_LORA_OPTI:
@@ -591,7 +926,9 @@ class DeepseekMLAForwardMixin:
 
             _kvb_v = kv_b_lora_v_prepare(self, attn_output)
 
-        if self.use_deep_gemm_bmm:
+        if dsa_cache_distributed_prefill:
+            attn_bmm_output = attn_output.flatten(1, 2)
+        elif self.use_deep_gemm_bmm:
             (
                 attn_output_val,
                 attn_output_scale,

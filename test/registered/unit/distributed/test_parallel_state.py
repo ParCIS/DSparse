@@ -87,10 +87,12 @@ def test_parallel_group_construction_tp8_attn_cp2():
 
         # Mock init_model_parallel_group to capture the groups being created
         created_groups = {}
+        created_group_kwargs = {}
 
         def mock_init_model_parallel_group(group_ranks, local_rank, backend, **kwargs):
             group_name = kwargs.get("group_name", "unknown")
             created_groups[group_name] = group_ranks
+            created_group_kwargs[group_name] = kwargs
 
             # Create a mock group object
             mock_group = Mock()
@@ -117,6 +119,7 @@ def test_parallel_group_construction_tp8_attn_cp2():
                 tensor_model_parallel_size=8,
                 pipeline_model_parallel_size=1,
                 attention_context_model_parallel_size=2,
+                use_pynccl_for_attention_tp=True,
             )
 
             # Verify TP groups
@@ -147,6 +150,7 @@ def test_parallel_group_construction_tp8_attn_cp2():
             assert (
                 attn_cp_groups == expected_attn_cp
             ), f"Wrong ATTN_CP groups: {attn_cp_groups}"
+            assert created_group_kwargs["attention_tp"]["use_pynccl"] is True
 
             print("TP=8, Attn CP=2 group construction verified")
 

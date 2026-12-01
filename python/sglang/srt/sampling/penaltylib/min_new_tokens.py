@@ -1,6 +1,7 @@
 import torch
 
 from sglang.srt.sampling.penaltylib.orchestrator import _BatchedPenalizer
+from sglang.srt.utils.common import pinned_tensor_from_list
 
 
 class BatchedMinNewTokensPenalizer(_BatchedPenalizer):
@@ -14,8 +15,8 @@ class BatchedMinNewTokensPenalizer(_BatchedPenalizer):
         )
 
     def _prepare(self):
-        self.min_new_tokens = torch.tensor(
-            data=[
+        self.min_new_tokens = pinned_tensor_from_list(
+            [
                 req.sampling_params.min_new_tokens for req in self.orchestrator.reqs()
             ],
             dtype=torch.int32,
@@ -24,13 +25,11 @@ class BatchedMinNewTokensPenalizer(_BatchedPenalizer):
 
         padded_stop_token_ids = torch.nn.utils.rnn.pad_sequence(
             sequences=[
-                torch.tensor(
-                    data=(
-                        list(
-                            (req.sampling_params.stop_token_ids or set())
-                            | (req.tokenizer.additional_stop_token_ids or set())
-                            | {req.tokenizer.eos_token_id}
-                        )
+                pinned_tensor_from_list(
+                    list(
+                        (req.sampling_params.stop_token_ids or set())
+                        | (req.tokenizer.additional_stop_token_ids or set())
+                        | {req.tokenizer.eos_token_id}
                     ),
                     dtype=torch.int64,
                     device=self.orchestrator.device,

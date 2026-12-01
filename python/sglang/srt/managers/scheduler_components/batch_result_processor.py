@@ -34,7 +34,13 @@ if TYPE_CHECKING:
     from sglang.srt.disaggregation.decode_kvcache_offload_manager import (
         DecodeKVCacheOffloadManager,
     )
+    from sglang.srt.layers.attention.dsa.dsa_cache_coordinator import (
+        DSACacheCoordinator,
+    )
     from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
+    from sglang.srt.managers.postfill_offload_admission import (
+        PostfillOffloadAdmission,
+    )
     from sglang.srt.managers.scheduler_components.logprob_result_processor import (
         SchedulerLogprobResultProcessor,
     )
@@ -69,6 +75,8 @@ class SchedulerBatchResultProcessor:
     token_to_kv_pool_allocator: "BaseTokenToKVPoolAllocator"
     tree_cache: "BasePrefixCache"
     hisparse_coordinator: Optional["HiSparseCoordinator"]
+    postfill_offload_admission: Optional["PostfillOffloadAdmission"] = None
+    dsa_cache_coordinator: Optional["DSACacheCoordinator"] = None
     req_to_token_pool: "ReqToTokenPool"
     decode_offload_manager: Optional["DecodeKVCacheOffloadManager"]
     metrics_collector: "SchedulerMetricsCollector"
@@ -91,6 +99,8 @@ class SchedulerBatchResultProcessor:
                 req.time_stats.set_quick_finish_time()
                 if self.server_args.enable_hisparse:
                     self.hisparse_coordinator.request_finished(req)
+                if self.dsa_cache_coordinator is not None:
+                    self.dsa_cache_coordinator.release_if_present(req.req_pool_idx)
                 release_kv_cache(req, self.tree_cache)
 
         # Note: Logprobs should be handled on the prefill engine.
@@ -181,6 +191,10 @@ class SchedulerBatchResultProcessor:
         result: Union[GenerationBatchResult, EmbeddingBatchResult],
     ):
         skip_stream_req = None
+        # (req, is_final_chunk) pairs fed to the chunk-overlapped DSA Cache
+        # admission: first sight reserves, every chunk stages its
+        # window on the staging stream, the final chunk closes the group.
+        postfill_offload_chunks: list[tuple[Req, bool]] = []
 
         if self.is_generation:
             if result.copy_done is not None:
@@ -217,7 +231,13 @@ class SchedulerBatchResultProcessor:
 
             for i, (req, next_token_id) in enumerate(zip(batch.reqs, next_token_ids)):
                 if req.finished() or req.is_retracted:
-                    # decode req in mixed batch or retracted req
+                    # decode req in mixed batch or retracted req.  An aborted
+                    # distributed request's in-flight chunk landed here: its
+                    # forward is done, so the admission may release it now.
+                    if self.postfill_offload_admission is not None:
+                        self.postfill_offload_admission.on_prefill_result_seen(
+                            req
+                        )
                     continue
 
                 if req.inflight_middle_chunks <= 0:
@@ -232,12 +252,27 @@ class SchedulerBatchResultProcessor:
                     if req.finished():
                         self._maybe_collect_routed_experts(req)
                         self._maybe_collect_indexer_topk(req)
-                        release_kv_cache(req, self.tree_cache)
+                        # A request finishing during prefill never reports a
+                        # final chunk; if the admission already reserved it
+                        # (distributed launch hook or an earlier chunk), the
+                        # admission owns the release: readiness and prompt
+                        # publication happen before pages and the slot are
+                        # freed when the pending group pops.
+                        if not (
+                            self.postfill_offload_admission is not None
+                            and self.postfill_offload_admission.on_prefill_finished(
+                                req
+                            )
+                        ):
+                            release_kv_cache(req, self.tree_cache)
                         req.time_stats.set_completion_time()
                     elif not batch.decoding_reqs or req not in batch.decoding_reqs:
-                        maybe_cache_unfinished_req(req, self.tree_cache)
+                        if self.postfill_offload_admission is None:
+                            maybe_cache_unfinished_req(req, self.tree_cache)
                         if self.server_args.enable_hisparse:
                             self.hisparse_coordinator.admit_request_into_staging(req)
+                        elif self.postfill_offload_admission is not None:
+                            postfill_offload_chunks.append((req, True))
 
                     self._maybe_collect_customized_info(i, req, logits_output)
 
@@ -270,6 +305,8 @@ class SchedulerBatchResultProcessor:
                 else:
                     # being chunked reqs' prefill is not finished
                     req.inflight_middle_chunks -= 1
+                    if self.postfill_offload_admission is not None:
+                        postfill_offload_chunks.append((req, False))
                     # There is only at most one request being currently chunked.
                     # Because this request does not finish prefill,
                     # we don't want to stream the request currently being chunked.
@@ -324,6 +361,9 @@ class SchedulerBatchResultProcessor:
                     # being chunked reqs' prefill is not finished
                     req.inflight_middle_chunks -= 1
                     req.time_stats.set_last_chunked_prefill_finish_time()
+
+        if postfill_offload_chunks:
+            self.postfill_offload_admission.on_prefill_chunks(postfill_offload_chunks)
 
         self.output_streamer.stream_output(
             batch.reqs, batch.return_logprob, skip_stream_req
@@ -720,17 +760,21 @@ class SchedulerBatchResultProcessor:
 
             if batch.return_logprob:
                 next_token_logprobs = logits_output.next_token_logprobs.tolist()
+                # Requests without optional logprobs carry empty Python lists;
+                # other requests in the same batch can still carry tensors.
                 if logits_output.next_token_top_logprobs_val:
                     logits_output.next_token_top_logprobs_val = [
-                        v.tolist() for v in logits_output.next_token_top_logprobs_val
+                        v.tolist() if isinstance(v, torch.Tensor) else v
+                        for v in logits_output.next_token_top_logprobs_val
                     ]
                     logits_output.next_token_top_logprobs_idx = [
-                        x.tolist() for x in logits_output.next_token_top_logprobs_idx
+                        x.tolist() if isinstance(x, torch.Tensor) else x
+                        for x in logits_output.next_token_top_logprobs_idx
                     ]
 
                 if logits_output.next_token_token_ids_logprobs_val:
                     logits_output.next_token_token_ids_logprobs_val = [
-                        v.tolist()
+                        v.tolist() if isinstance(v, torch.Tensor) else v
                         for v in logits_output.next_token_token_ids_logprobs_val
                     ]
         # else: Spec V1 — output_ids, update_finish_state, grammar, and reasoning tokens
@@ -835,6 +879,12 @@ class SchedulerBatchResultProcessor:
             else:
                 if self.server_args.enable_hisparse:
                     self.hisparse_coordinator.request_finished(req)
+                req_pool_idx = req.req_pool_idx
+                dsa_prefix_inserted = False
+                if self.postfill_offload_admission is not None:
+                    dsa_prefix_inserted = (
+                        self.postfill_offload_admission.publish_finished_prefix(req)
+                    )
                 prepare_release = getattr(
                     self.model_worker, "prepare_for_kv_cache_release", None
                 )
@@ -845,7 +895,11 @@ class SchedulerBatchResultProcessor:
                     if get_global_server_args().enable_mamba_extra_buffer_lazy()
                     else True
                 )
+                if dsa_prefix_inserted:
+                    is_insert = False
                 release_kv_cache(req, self.tree_cache, is_insert=is_insert)
+                if self.dsa_cache_coordinator is not None:
+                    self.dsa_cache_coordinator.release_if_present(req_pool_idx)
 
             req.time_stats.set_completion_time()
 

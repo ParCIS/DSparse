@@ -225,6 +225,10 @@ def build_kv_cache(
         chunked_prefill_size=effective_chunked_prefill_size,
         sliding_window_size=sliding_window_size,
     )
+    if server_args.enable_dsa_cache and not disable_radix_cache:
+        # The allocator remains 64-token paged.  The tree uses one complete
+        # owner-Indexer page per rank as its atomic sharing/eviction unit.
+        params.page_size = page_size * ps.tp_size
 
     tree_cache = create_tree_cache(
         TreeCacheBuildContext(

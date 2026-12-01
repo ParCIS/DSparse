@@ -477,6 +477,8 @@ class DeepseekSparseAttnBackend(
         page_table = self.req_to_token_pool.req_to_token[
             forward_batch.req_pool_indices, :max_seqlen_k
         ]
+        if forward_batch.forward_mode.is_extend():
+            page_table = self.token_to_kv_pool.translate_loc_to_device(page_table)
 
         page_table_1_flattened = None
         topk_indices_offset = None

@@ -268,6 +268,7 @@ MLA_ATTENTION_BACKENDS = [
     "tokenspeed_mla",
     "ascend",
     "dsa",
+    "dsa_cache",
     "nsa",  # Deprecated alias for "dsa"
     "intel_xpu",
 ]
@@ -435,6 +436,7 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         self._eager_prefill_registry = _EagerBufferRegistry()
         self.draft_model_idx = draft_model_idx
         self.enable_hisparse = server_args.enable_hisparse
+        self.enable_dsa_cache = server_args.enable_dsa_cache
 
         self.remote_instance_transfer_engine = None
         self.remote_instance_transfer_engine_session_id = ""
@@ -564,6 +566,9 @@ class ModelRunner(ModelRunnerKVCacheMixin):
 
         # For hisparse (must be set before initialize() so CUDA graph capture can see it)
         self.hisparse_coordinator = None
+        self.dsa_cache_coordinator = None
+        self.dsa_cache_shared_host = None
+        self._dsa_cache_host_rows = None
 
         self._linear_attn_registry_cache: Any = _UNSET
 
@@ -628,6 +633,108 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                 server_args=self.server_args,
                 port=self.dist_port,
             )
+
+    def _dsa_cache_max_graph_bucket(self) -> int:
+        # _validate_dsa_cache_runtime_args requires an explicit, non-empty
+        # --cuda-graph-bs, so no fallback bucket is needed here.
+        return max(self.server_args.cuda_graph_bs)
+
+    def _dsa_cache_max_decode_batch_size(self) -> int:
+        # Reserve enough dummy slots for both captured CUDA Graph buckets and
+        # eager/out-of-graph decode batches up to the worker's request pool
+        # capacity (including DP-Attention alignment padding).
+        max_req = self.req_to_token_pool.req_to_token.shape[0] - 1
+        if self.server_args.enable_dp_attention:
+            attn_tp_size = self.attention_tp_group.world_size
+            max_req = ((max_req + attn_tp_size - 1) // attn_tp_size) * attn_tp_size
+        return max(self._dsa_cache_max_graph_bucket(), max_req)
+
+    def maybe_init_dsa_cache_host_mapping(self) -> None:
+        """Create and register the fixed Host KV after model initialization."""
+
+        if not self.enable_dsa_cache:
+            return
+
+        from sgl_kernel import flashmla_ops as _flashmla_ops  # noqa: F401
+
+        from sglang.srt.layers.attention.dsa.dsa_cache_coordinator import (
+            MAX_CONTEXT as DSA_MAX_CONTEXT,
+        )
+        from sglang.srt.layers.attention.dsa.dsa_cache_coordinator import (
+            PAGE_SIZE as DSA_PAGE_SIZE,
+        )
+        from sglang.srt.layers.attention.dsa.dsa_cache_coordinator import (
+            SharedRegisteredHostKV,
+        )
+
+        if self.model_config.context_len > DSA_MAX_CONTEXT:
+            raise ValueError("DSA Cache model context exceeds its supported maximum")
+        host_tokens = self.server_args.dsa_cache_host_tokens_per_dp()
+        if not host_tokens:
+            raise ValueError(
+                "DSA Cache requires --dsa-cache-host-tokens or --max-total-tokens"
+            )
+        # Graph padding rows never reach the native data path and share one
+        # page outside the real Host-token budget.
+        self._dsa_cache_host_rows = (
+            (host_tokens + DSA_PAGE_SIZE - 1) // DSA_PAGE_SIZE + 1
+        )
+        self._dsa_cache_host_rows *= DSA_PAGE_SIZE
+        num_layers = max(
+            self.model_config.num_hidden_layers,
+            self.model_config.num_attention_layers,
+        )
+        # Bridge attribute: consumed by maybe_init_dsa_cache_coordinator(),
+        # then released.
+        self.dsa_cache_shared_host = SharedRegisteredHostKV(
+            num_layers * self._dsa_cache_host_rows,
+            group=self.attention_tp_group.cpu_group,
+            ops=torch.ops.sgl_kernel,
+        )
+
+    def maybe_init_dsa_cache_coordinator(self) -> None:
+        if not self.enable_dsa_cache:
+            return
+
+        from sglang.srt.layers.attention.dsa.dsa_cache_coordinator import (
+            MAX_CONTEXT as DSA_MAX_CONTEXT,
+        )
+        from sglang.srt.layers.attention.dsa.dsa_cache_coordinator import (
+            DSACacheCoordinator,
+        )
+
+        host_rows = self._dsa_cache_host_rows
+        if host_rows is None or self.dsa_cache_shared_host is None:
+            raise RuntimeError(
+                "DSA Cache Host KV was not initialized before coordinator creation"
+            )
+        tp_head_parallel = os.environ.get("DSPARSE_TP_HEAD_PARALLEL", "0") not in (
+            "",
+            "0",
+        )
+        self.dsa_cache_coordinator = DSACacheCoordinator(
+            max_req_pool_slots=self.req_to_token_pool.req_to_token.shape[0],
+            dummy_slots=self._dsa_cache_max_decode_batch_size(),
+            host_rows=host_rows,
+            max_context=min(self.model_config.context_len, DSA_MAX_CONTEXT),
+            num_layers=self.num_effective_layers,
+            world_size=1 if tp_head_parallel else self.attention_tp_group.world_size,
+            q_heads=self.model_config.num_attention_heads,
+            v_head_dim=self.model_config.v_head_dim,
+            device=self.device,
+            # NCCL device group: per-layer distributed-prefill collectives
+            # (host-status all_reduce, DLI A2A, query-to-head A2A) stay on the
+            # forward stream without host staging.
+            group=None if tp_head_parallel else self.attention_tp_group.device_group,
+            collective_group=None if tp_head_parallel else self.attention_tp_group,
+            shared_host=self.dsa_cache_shared_host,
+            distributed_prefill_chunk_size=self.server_args.chunked_prefill_size,
+            logical_token_capacity=self.token_to_kv_pool_allocator.size,
+            radix_enabled=not self.server_args.disable_radix_cache,
+            host_writer_rank=self.attention_tp_group.rank_in_group,
+            host_writer_world_size=self.attention_tp_group.world_size,
+        )
+        self.dsa_cache_shared_host = None
 
     def initialize(self, pre_model_load_memory: float):
         server_args = self.server_args
@@ -828,6 +935,9 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                     ),
                     host_to_device_ratio=hisparse_cfg.host_to_device_ratio,
                 )
+            if self.enable_dsa_cache:
+                self.maybe_init_dsa_cache_host_mapping()
+                self.maybe_init_dsa_cache_coordinator()
             self.init_attention_backend()
             self.kernel_warmup()
             self._pre_initialize_flashinfer_allreduce_workspace()
@@ -1173,6 +1283,7 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                 moe_data_model_parallel_size=self.moe_dp_size,
                 duplicate_tp_group=self.server_args.enable_pdmux,
                 enable_symm_mem=self.server_args.enable_symm_mem,
+                use_pynccl_for_attention_tp=self.enable_dsa_cache,
                 recovered_rank=self.server_args.elastic_ep_rejoin,
             )
             initialize_dp_attention(
@@ -3318,6 +3429,13 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                 # _in_piecewise_cuda_graph stay consistent with the PCG-traced
                 # graph (preventing runtime recompilation) and (b) PCG-specific
                 # code paths (MoE, attention) can access their layer objects.
+                # CUDA fallbacks must NOT take this wrap: the trampoline would
+                # route them through the compiled model, and the distributed
+                # prefill's plan-derived slicing specializes per chunk shape
+                # (tens of seconds of recompilation per new shape).  The
+                # uncompiled path is selected by the trampoline instead, and
+                # the model's distributed branches fall back to direct backend
+                # calls when no forward context is set.
                 with (
                     enable_piecewise_cuda_graph(),
                     set_forward_context(
@@ -3539,6 +3657,11 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                     forward_batch,
                     pp_proxy_tensors=pp_proxy_tensors,
                 )
+                if (
+                    self.dsa_cache_coordinator is not None
+                    and forward_batch.forward_mode.is_decode()
+                ):
+                    self.dsa_cache_coordinator.record_decode_step_use()
                 return ModelRunnerOutput(logits_output=ret, can_run_graph=can_run_graph)
 
             # For MLP sync
@@ -3597,6 +3720,12 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                 and self.pp_group.is_last_rank
             ):
                 forward_batch.post_forward_mlp_sync_batch(ret)
+
+            if (
+                self.dsa_cache_coordinator is not None
+                and forward_batch.forward_mode.is_decode()
+            ):
+                self.dsa_cache_coordinator.record_decode_step_use()
 
             return ModelRunnerOutput(logits_output=ret, can_run_graph=can_run_graph)
 

@@ -438,6 +438,32 @@ def test_zero_input():
     assert (fp8_f32 == 0).all()
 
 
+def test_negative_locations_skip_non_owner_rows():
+    _skip_if_unavailable()
+    key = torch.randn((4, HEAD_DIM), device="cuda", dtype=torch.bfloat16)
+    loc = torch.tensor([3, -1, 9, -1], device="cuda", dtype=torch.int64)
+    buf = torch.full(
+        (1, PAGE_SIZE * BYTES_PER_TOKEN),
+        0xA5,
+        dtype=torch.uint8,
+        device="cuda",
+    )
+    before = buf.clone()
+
+    fused_store_index_k_cache(key, buf, loc, page_size=PAGE_SIZE)
+    torch.cuda.synchronize()
+
+    assert not torch.equal(buf, before)
+    changed = (buf != before).view(-1)
+    for token in range(PAGE_SIZE):
+        if token in (3, 9):
+            continue
+        value_begin = token * HEAD_DIM
+        scale_begin = PAGE_SIZE * HEAD_DIM + token * 4
+        assert not changed[value_begin : value_begin + HEAD_DIM].any()
+        assert not changed[scale_begin : scale_begin + 4].any()
+
+
 # TEST 6: Sanity check — verify reference itself writes non-zero data
 def test_reference_writes_nonzero():
     _skip_if_unavailable()

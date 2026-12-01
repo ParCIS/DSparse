@@ -655,6 +655,8 @@ async def async_request_sglang_generate(
         output.start_time = st
         most_recent_timestamp = st
         last_output_len = 0
+        n_data_chunks = 0
+        last_chunk_tail = ""
         try:
             async with session.post(
                 url=api_url, json=payload, headers=headers
@@ -671,6 +673,8 @@ async def async_request_sglang_generate(
                             pass
                         else:
                             data = json.loads(chunk)
+                            n_data_chunks += 1
+                            last_chunk_tail = chunk[-400:]
 
                             # NOTE: Some completion API might have a last
                             # usage summary response without a token so we
@@ -697,10 +701,37 @@ async def async_request_sglang_generate(
                                 most_recent_timestamp = timestamp
                                 last_output_len = output_len
 
+                            elif (
+                                isinstance(data.get("meta_info"), dict)
+                                and data["meta_info"].get("finish_reason")
+                            ):
+                                # A served request whose visible text is
+                                # empty: e.g. under --disable-ignore-eos the
+                                # model's FIRST sampled token is the stop/EOS
+                                # token (id 1), so the single final chunk
+                                # carries text="". That is a real completion,
+                                # not a zero-latency ghost -- record its token
+                                # count and first-token latency instead of
+                                # silently dropping the whole request.
+                                output_len = (
+                                    data["meta_info"].get("completion_tokens")
+                                    or output_len
+                                )
+                                if ttft == 0.0:
+                                    ttft = time.perf_counter() - st
+                                    output.ttft = ttft
+
                     output.generated_text = generated_text
                     output.success = True
                     output.latency = latency
                     output.output_len = output_len
+                    if not generated_text and n_data_chunks == 0:
+                        # A 200 stream that delivered not even one data
+                        # chunk: the request was never served (the BEN-013
+                        # ghost class). Surface it as an attributable error
+                        # instead of a silent zero-latency success.
+                        output.success = False
+                        output.error = "empty-stream: no data chunks"
                 else:
                     output.error = (
                         (response.reason or "") + ": " + (await response.text())
@@ -2018,6 +2049,7 @@ if __name__ == "__main__":
         type=str,
         default="sharegpt",
         choices=[
+            "agentic-trace",
             "autobench",
             "sharegpt",
             "custom",
@@ -2025,6 +2057,7 @@ if __name__ == "__main__":
             "random",
             "random-ids",
             "generated-shared-prefix",
+            "infinitebench",
             "mmmu",
             "image",
             "mooncake",
@@ -2035,6 +2068,44 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--dataset-path", type=str, default="", help="Path to the dataset."
+    )
+    parser.add_argument(
+        "--dataset-offset",
+        type=int,
+        default=0,
+        help="Rotate the conversation list before sampling (agentic-trace).",
+    )
+    parser.add_argument(
+        "--agentic-max-turns",
+        type=int,
+        default=None,
+        help="Cap each agentic-trace conversation to this many turns.",
+    )
+    parser.add_argument(
+        "--agentic-routed-dp-size",
+        type=int,
+        default=None,
+        help="Pin each agentic-trace conversation to one routed DP rank. "
+        "Unset preserves the SGLang upstream behavior.",
+    )
+    parser.add_argument(
+        "--infinibench-min-context",
+        type=int,
+        default=100000,
+        help="InfiniteBench band filter: keep rows with "
+        "prompt_len + output_len >= this (default 100000).",
+    )
+    parser.add_argument(
+        "--infinibench-max-context",
+        type=int,
+        default=110000,
+        help="InfiniteBench band filter: keep rows with "
+        "prompt_len + output_len <= this (default 110000).",
+    )
+    parser.add_argument(
+        "--sort-len",
+        action="store_true",
+        help="Sort sampled requests by prompt length ascending (infinitebench).",
     )
     parser.add_argument(
         "--speed-bench-category",

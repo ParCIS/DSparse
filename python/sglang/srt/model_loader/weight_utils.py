@@ -891,20 +891,29 @@ def _prefetch_all_checkpoints(
 
 def _drop_file_cache_after_load(path: str) -> None:
     """Release of checkpoint pages after weights have been copied out. Used to avoid CPU OOM in RL."""
+    import threading
+
     posix_fadvise = getattr(os, "posix_fadvise", None)
     dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
     if posix_fadvise is None or dontneed is None:
         return
 
-    fd = None
-    try:
-        fd = os.open(path, os.O_RDONLY)
-        posix_fadvise(fd, 0, 0, dontneed)
-    except OSError as e:
-        logger.debug("Failed to drop file cache for %s: %s", path, e)
-    finally:
-        if fd is not None:
-            os.close(fd)
+    # Kernel-side page invalidation is slow (~0.6 GB/s on NFS-backed files,
+    # single-threaded under the inode lock); a 643 GB checkpoint would block
+    # the load path for tens of minutes. The drop is fire-and-forget work,
+    # so run it in a daemon thread and never block loading.
+    def _drop() -> None:
+        fd = None
+        try:
+            fd = os.open(path, os.O_RDONLY)
+            posix_fadvise(fd, 0, 0, dontneed)
+        except OSError as e:
+            logger.debug("Failed to drop file cache for %s: %s", path, e)
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+    threading.Thread(target=_drop, daemon=True).start()
 
 
 def safetensors_weights_iterator(
@@ -1056,11 +1065,25 @@ def buffered_multi_thread_safetensors_weights_iterator(
     At most (max_workers + 1) shard files are in-flight at any time:
     max_workers loading concurrently + 1 prefetched and ready to yield.
     Peak CPU RAM ≈ (max_workers + 2) × shard_file_size.
+
+    drop_cache_after_load is accepted but not acted on here; the caller
+    (DefaultModelLoader.load_model) owns eviction and defers it until the
+    whole load has finished.
     """
     if prefetch and not disable_mmap:
         _prefetch_all_checkpoints(
             sorted(hf_weights_files), num_threads=prefetch_num_threads
         )
+    # Stagger shard order across distributed ranks so TP workers do not fault
+    # the exact same safetensors inode in lockstep on shared/FUSE storage.
+    if torch.distributed.is_initialized() and len(hf_weights_files) > 1:
+        rank = torch.distributed.get_rank()
+        world_size = torch.distributed.get_world_size()
+        if world_size > 1:
+            offset = (rank * len(hf_weights_files)) // world_size
+            hf_weights_files = list(hf_weights_files[offset:]) + list(
+                hf_weights_files[:offset]
+            )
     enable_tqdm = (
         not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
     )
@@ -1105,6 +1128,11 @@ def buffered_multi_thread_safetensors_weights_iterator(
                 for name in sorted(state_dict.keys()):
                     yield name, state_dict[name]
                 del state_dict
+                # No per-shard eviction here: the yielded tensors are mmap
+                # views that consumers keep reading (including the weight
+                # repack after load); evicting now would turn those reads
+                # into 4 KiB page faults.  The caller evicts once, after
+                # the full load has finished.
                 pbar.update(1)
 
 

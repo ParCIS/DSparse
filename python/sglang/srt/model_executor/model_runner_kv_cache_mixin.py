@@ -20,6 +20,10 @@ from sglang.srt.mem_cache.allocator import (
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.common import get_req_to_token_extra_context_len
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+from sglang.srt.mem_cache.dsa_cache_memory_pool import (
+    DSACacheTokenToKVPool,
+    DSACacheTokenToKVPoolAllocator,
+)
 from sglang.srt.mem_cache.hisparse_memory_pool import (
     DeepSeekV4HiSparseTokenToKVPoolAllocator,
     HiSparseDSATokenToKVPool,
@@ -551,7 +555,13 @@ class ModelRunnerKVCacheMixin:
                 )
         elif self.use_mla_backend and is_dsa_model:
             PoolCls = (
-                HiSparseDSATokenToKVPool if self.enable_hisparse else DSATokenToKVPool
+                HiSparseDSATokenToKVPool
+                if self.enable_hisparse
+                else (
+                    DSACacheTokenToKVPool
+                    if self.enable_dsa_cache
+                    else DSATokenToKVPool
+                )
             )
             pool_kwargs = {}
             if self.enable_hisparse:
@@ -560,8 +570,16 @@ class ModelRunnerKVCacheMixin:
                 pool_kwargs["host_to_device_ratio"] = parse_hisparse_config(
                     self.server_args
                 ).host_to_device_ratio
+            pool_size = self.max_total_num_tokens
+            if self.enable_dsa_cache:
+                # Distributed Prefill stages fresh KV to Host in-flight and
+                # fused-stores owner Indexer K into the coordinator's owner
+                # cache, so the SGLang device KV/Indexer buffers only need a
+                # minimal dummy backing (page 0).
+                pool_size = self.page_size
+                pool_kwargs["index_buf_size"] = self.page_size
             self.token_to_kv_pool = PoolCls(
-                self.max_total_num_tokens,
+                pool_size,
                 page_size=self.page_size,
                 dtype=self.kv_cache_dtype,
                 kv_lora_rank=self.model_config.kv_lora_rank,
@@ -787,6 +805,28 @@ class ModelRunnerKVCacheMixin:
                                 host_to_device_ratio=hisparse_cfg.host_to_device_ratio,
                             )
                         )
+                    elif self.enable_dsa_cache:
+                        host_tokens = self.server_args.dsa_cache_host_tokens_per_dp()
+                        logical_size = (
+                            host_tokens
+                            if self.server_args.enable_dp_attention
+                            and self.server_args.dp_size > 1
+                            else max(self.max_total_num_tokens, host_tokens)
+                        )
+                        logical_size = (
+                            (logical_size + self.page_size - 1) // self.page_size
+                        ) * self.page_size
+                        self.token_to_kv_pool_allocator = (
+                            DSACacheTokenToKVPoolAllocator(
+                                self.max_total_num_tokens,
+                                logical_size=logical_size,
+                                page_size=self.page_size,
+                                dtype=self.kv_cache_dtype,
+                                device=self.device,
+                                kvcache=self.token_to_kv_pool,
+                                need_sort=need_sort,
+                            )
+                        )
                     elif self.page_size == 1:
                         self.token_to_kv_pool_allocator = TokenToKVPoolAllocator(
                             self.max_total_num_tokens,
@@ -951,6 +991,17 @@ class ModelRunnerKVCacheMixin:
 
         configurator = create_memory_pool_configurator(self)
         config = configurator.calculate_pool_sizes(available_bytes, page_size)
+
+        if (
+            self.server_args.enable_dsa_cache
+            and self.server_args.max_total_tokens is not None
+        ):
+            # The device pool is a single dummy page here, so physical
+            # capacity must not clamp the operator's logical capacity;
+            # host capacity is validated by the coordinator.
+            config = configurator.calculate_pool_sizes_from_max_tokens(
+                self.server_args.max_total_tokens, page_size
+            )
 
         # Apply external constraints (user cap, page alignment, PP sync)
         constrained = self._apply_token_constraints(config.max_total_num_tokens)

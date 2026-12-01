@@ -145,6 +145,10 @@ def build_replay_fb_view(
         input_ids=buffers.input_ids[:num_tokens],
         req_pool_indices=buffers.req_pool_indices[:bs],
         seq_lens=buffers.seq_lens[:bs],
+        # Fixed-address raw token count (refreshed by replay_prepare before
+        # this view is built).  Backends whose captured graphs read it can mask
+        # padding rows consistently with their in-graph request mapping.
+        num_token_non_padded=buffers.num_token_non_padded,
         seq_lens_sum=(
             None
             if forward_batch.seq_lens_sum is None
@@ -1151,6 +1155,9 @@ class CudaGraphRunner:
             is_encoder_decoder=self.is_encoder_decoder,
         )
         attn_backend.init_forward_metadata_out_graph(fb_view)
+
+        if self.model_runner.dsa_cache_coordinator is not None:
+            self.model_runner.dsa_cache_coordinator.num_real_reqs.fill_(raw_bs)
 
         # Store fields
         self.raw_bs = raw_bs

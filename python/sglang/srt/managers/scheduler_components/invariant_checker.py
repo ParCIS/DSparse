@@ -91,7 +91,7 @@ class SchedulerInvariantChecker:
         else:
             protected = self.tree_cache.protected_size()
             session_held = self.pool_stats_observer.session_held_tokens()
-            total = self.max_total_num_tokens
+            total = self.token_to_kv_pool_allocator.size
         return self._check_pool_invariant(
             "full",
             ps.full_available_size,

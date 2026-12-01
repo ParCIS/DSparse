@@ -1,0 +1,3 @@
+[submodule "3rdparty/FlashMLA/csrc/cutlass"]
+	path = 3rdparty/FlashMLA/csrc/cutlass
+	url = https://github.com/NVIDIA/cutlass.git

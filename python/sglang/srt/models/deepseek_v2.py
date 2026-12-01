@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import nullcontext
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
@@ -1474,6 +1475,10 @@ class DeepseekV2AttentionMLA(
         attn_tp_rank = get_attention_tp_rank()
         attn_tp_size = get_attention_tp_size()
         self.use_dsa = is_deepseek_dsa(config)
+        self.enable_dsa_cache = get_global_server_args().enable_dsa_cache
+        self._dsa_tp_head_parallel = os.environ.get(
+            "DSPARSE_TP_HEAD_PARALLEL", "0"
+        ) not in ("", "0")
         self.dsa_enable_prefill_cp = dsa_enable_prefill_cp
         self.mla_enable_prefill_cp = mla_enable_prefill_cp
         if self.dsa_enable_prefill_cp:
@@ -1505,15 +1510,32 @@ class DeepseekV2AttentionMLA(
                 prefix=add_prefix("fused_qkv_a_proj_with_mqa", prefix),
             )
             self.q_a_layernorm = RMSNorm(self.q_lora_rank, eps=config.rms_norm_eps)
-            self.q_b_proj = ColumnParallelLinear(
-                q_lora_rank,
-                self.num_heads * self.qk_head_dim,
-                bias=False,
-                quant_config=self._get_q_b_proj_quant_config(quant_config),
-                prefix=add_prefix("q_b_proj", prefix),
-                tp_rank=attn_tp_rank,
-                tp_size=attn_tp_size,
-            )
+            if (
+                self.enable_dsa_cache
+                and attn_tp_size > 1
+                and not self._dsa_tp_head_parallel
+            ):
+                # Distributed DSA Cache Prefill and Decode always project full-head Q;
+                # construct one ReplicatedLinear instead of holding both sharded and full copies.
+                self.q_b_proj = ReplicatedLinear(
+                    q_lora_rank,
+                    self.num_heads * self.qk_head_dim,
+                    bias=False,
+                    quant_config=self._get_q_b_proj_quant_config(quant_config),
+                    prefix=add_prefix("q_b_proj", prefix),
+                )
+                self.q_b_proj_full = self.q_b_proj
+            else:
+                self.q_b_proj = ColumnParallelLinear(
+                    q_lora_rank,
+                    self.num_heads * self.qk_head_dim,
+                    bias=False,
+                    quant_config=self._get_q_b_proj_quant_config(quant_config),
+                    prefix=add_prefix("q_b_proj", prefix),
+                    tp_rank=attn_tp_rank,
+                    tp_size=attn_tp_size,
+                )
+                self.q_b_proj_full = None
         else:
             self.q_proj = ColumnParallelLinear(
                 self.hidden_size,
@@ -1662,7 +1684,17 @@ class DeepseekV2AttentionMLA(
         self.attn_mha.kv_b_proj = None
 
         self.w_kc = None
+        self.w_kc_full = None
+        self.w_scale_full = None
+        self.w_scale_k_full = None
         self.w_vc = None
+        # DSA Cache prefill-only full-head replicas: populated once
+        # after checkpoint load by the weight loader, mirroring w_kc_full.
+        self.w_vc_full = None
+        self.w_scale_v_full = None
+        self.w_scale_vc_scalar_full = None
+        # Stable per-layer projector handle for eager distributed Prefill.
+        self.attn_mqa.dsa_distributed_projector = self._project_dsa_cache_full_v
         self.w_scale = 1.0
 
         self.w_scale_k = None
@@ -2509,7 +2541,9 @@ class DeepseekV2Model(nn.Module):
 
 class DeepseekV2ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
     # for quark model load
-    packed_modules_mapping = {}
+    packed_modules_mapping = {
+        "gate_up_proj": ["gate_proj", "up_proj"],
+    }
 
     def __init__(
         self,
@@ -2519,6 +2553,7 @@ class DeepseekV2ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
     ) -> None:
         super().__init__()
 
+        self.packed_modules_mapping = dict(self.packed_modules_mapping)
         # for quark model load
         # Fuse q_a_proj and kv_a_proj_with_mqa along output dimension when q_lora_rank is not None
         self.fuse_qkv_a_proj = (

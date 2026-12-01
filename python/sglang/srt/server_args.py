@@ -173,6 +173,7 @@ ATTENTION_BACKEND_CHOICES = [
     "torch_native",
     "flex_attention",
     "dsa",
+    "dsa_cache",
     "nsa",  # Deprecated alias for "dsa"
     "dsv4",
     "compressed",  # Deprecated alias for "dsv4"
@@ -700,6 +701,10 @@ class ServerArgs:
     enable_hisparse: bool = False
     hisparse_config: Optional[str] = None
 
+    # Distributed DSA Cache (SM90)
+    enable_dsa_cache: bool = False
+    dsa_cache_host_tokens: int = 0
+
     # LMCache
     enable_lmcache: bool = False
     lmcache_config_file: Optional[str] = None
@@ -975,6 +980,7 @@ class ServerArgs:
         # deterministic backend is set before auto-detection fills it in.
         self._handle_deterministic_inference()
         self._handle_attention_backend_compatibility()
+        self._validate_dsa_cache_runtime_args()
         self._handle_mamba_backend()
         self._handle_linear_attn_backend()
         self._handle_kv4_compatibility()
@@ -1533,7 +1539,14 @@ class ServerArgs:
         # Set cuda graph batch sizes
         if self.device != "cpu":
             if self.cuda_graph_bs is None:
-                self.cuda_graph_bs = self._generate_cuda_graph_batch_sizes()
+                if self.enable_dsa_cache:
+                    # DSA Cache decode buckets are capped by the host request
+                    # slots (and explicit cuda_graph_max_bs); claim the ladder
+                    # before the generic one fills this field.
+                    self.cuda_graph_bs = self._dsa_cache_graph_ladder()
+                    self.cuda_graph_max_bs = max(self.cuda_graph_bs)
+                else:
+                    self.cuda_graph_bs = self._generate_cuda_graph_batch_sizes()
             else:
                 self.cuda_graph_max_bs = max(self.cuda_graph_bs)
         else:
@@ -1558,7 +1571,13 @@ class ServerArgs:
             # Refer to pr #15927, by default we set the piecewise cuda graph max tokens to the chunked prefill size by default.
             # For MLA backend, the introduction of piecewise cuda graph will influence the kernel dispatch difference compared to the original mode.
             # To avoid the performance regression, we set the max tokens to 2048 by default.
-            if not self.use_mla_backend():
+            # DSA Cache must cover whole prefill chunks instead: its admission
+            # stages KV outside the forward pass, so with the MLA 2048 default
+            # PiecewiseCudaGraphRunner.can_run would silently fall back to
+            # eager for every >=2048-token chunk.
+            if self.enable_dsa_cache:
+                self.piecewise_cuda_graph_max_tokens = self.chunked_prefill_size
+            elif not self.use_mla_backend():
                 self.piecewise_cuda_graph_max_tokens = self.chunked_prefill_size
             else:
                 self.piecewise_cuda_graph_max_tokens = 2048
@@ -1652,6 +1671,26 @@ class ServerArgs:
                 "Use environment variable SGLANG_SYMM_MEM_PREALLOC_GB_SIZE to change the prealloc size."
             )
 
+    def _dsa_cache_graph_ladder(self) -> list[int]:
+        cap = self.max_running_requests
+        if self.cuda_graph_max_bs is not None:
+            cap = min(cap, self.cuda_graph_max_bs)
+        buckets = []
+        bs = 1
+        while bs <= cap:
+            buckets.append(bs)
+            bs *= 2
+        return buckets
+
+    def dsa_cache_host_tokens_per_dp(self) -> int:
+        """Return one DPA worker's Host-token budget."""
+
+        total_tokens = self.dsa_cache_host_tokens or self.max_total_tokens or 0
+        if not self.enable_dp_attention or self.dp_size == 1:
+            return total_tokens
+        tokens_per_dp = total_tokens // self.dp_size
+        return tokens_per_dp // self.page_size * self.page_size
+
     def _generate_cuda_graph_batch_sizes(self):
         """
         Generate the list of batch sizes for CUDA graph capture based on cuda_graph_max_bs.
@@ -1724,6 +1763,63 @@ class ServerArgs:
         ]
 
         return capture_sizes
+
+    def _apply_dsa_cache_defaults(self):
+        """Fill in the flag set DSA Cache requires instead of demanding it.
+
+        Only values the user left unset are assigned.  Conflicting explicit
+        values still fail fast in _validate_dsa_cache_runtime_args.
+        """
+        if self.attention_backend is None:
+            self.attention_backend = "dsa"
+        if self.decode_attention_backend is None:
+            self.decode_attention_backend = "dsa_cache"
+        if self.kv_cache_dtype == "auto":
+            self.kv_cache_dtype = "fp8_e4m3"
+        if self.dsa_prefill_backend is None:
+            self.dsa_prefill_backend = "flashmla_kv"
+        if self.dsa_decode_backend is None:
+            self.dsa_decode_backend = "flashmla_kv"
+        # ReqToTokenPool is the single active-request authority. Host and
+        # Indexer token capacity remain independent admission limits.
+        if self.max_running_requests is None:
+            self.max_running_requests = 64
+        # Distributed chunk planner: one distributed step carries a whole chunk
+        # of world_size-strided query rows, so the default effective chunk is
+        # 8192 * tp_size tokens (the per-rank query cap of the planner). Only
+        # the untouched default is replaced; an explicit user chunk survives
+        # and is validated against the cap. Distributed Prefill runs eager
+        # while Decode keeps its full CUDA Graph.
+        distributed_chunk = 8192 * self.tp_size
+        if self.chunked_prefill_size in (None, -1):
+            logger.info(
+                "DSA Cache distributed prefill: effective chunked_prefill_size "
+                "%s -> %d (8192 per-rank query rows x TP%d)",
+                self.chunked_prefill_size,
+                distributed_chunk,
+                self.tp_size,
+            )
+            self.chunked_prefill_size = distributed_chunk
+        if self.max_prefill_tokens < self.chunked_prefill_size:
+            logger.info(
+                "DSA Cache distributed prefill: max_prefill_tokens %s -> %d to "
+                "cover one distributed chunk",
+                self.max_prefill_tokens,
+                self.chunked_prefill_size,
+            )
+            self.max_prefill_tokens = self.chunked_prefill_size
+        # Distributed Prefill runs eager; its NCCL collectives are not
+        # compatible with piecewise graph capture.
+        self.disable_piecewise_cuda_graph = True
+        logger.info(
+            "DSA Cache defaults applied: "
+            f"attention_backend={self.attention_backend}, "
+            f"decode_attention_backend={self.decode_attention_backend}, "
+            f"kv_cache_dtype={self.kv_cache_dtype}, "
+            f"max_running_requests={self.max_running_requests}, "
+            f"piecewise_cuda_graph={'off' if self.disable_piecewise_cuda_graph else 'on'}, "
+            f"piecewise_cuda_graph_max_tokens={self.piecewise_cuda_graph_max_tokens}"
+        )
 
     def _set_default_dsa_kv_cache_dtype(self, major: int, quantization: str) -> str:
         user_set_prefill = self.dsa_prefill_backend is not None
@@ -1919,9 +2015,10 @@ class ServerArgs:
                     else:
                         # Pure TP and partial DP Attention mode is active for DSA, logging a warning
                         if self.dp_size < self.tp_size:
+                            attn_tp_size = self.tp_size // self.dp_size
                             logger.warning(
                                 f"DSA with TP mode is active, dp_size={self.dp_size}, tp_size={self.tp_size}, "
-                                f"attn_tp_size={self.tp_size}, attention weights will be sharded across {self.tp_size} ranks."
+                                f"attn_tp_size={attn_tp_size}, attention weights will be sharded across {attn_tp_size} ranks."
                             )
 
                     # Deferred import to avoid a circular import at module-load
@@ -1947,6 +2044,8 @@ class ServerArgs:
                     import torch
 
                     major, _ = torch.cuda.get_device_capability()
+                    if self.enable_dsa_cache:
+                        self._apply_dsa_cache_defaults()
                     self._set_default_dsa_kv_cache_dtype(major, self.quantization)
                     self._set_default_dsa_backends(self.kv_cache_dtype, major)
 
@@ -2848,6 +2947,18 @@ class ServerArgs:
                 f"Attention backend not specified. Use {self.attention_backend} backend by default."
             )
 
+        if self.enable_dsa_cache:
+            from sglang.srt.configs.model_config import is_deepseek_dsa
+
+            if self.enable_hisparse:
+                raise ValueError(
+                    "--enable-dsa-cache and --enable-hisparse are exclusive"
+                )
+            if not is_deepseek_dsa(model_config.hf_config):
+                raise ValueError("--enable-dsa-cache requires a DeepSeek DSA model")
+            if self.kv_cache_dtype != "fp8_e4m3":
+                raise ValueError("DSA Cache requires --kv-cache-dtype fp8_e4m3")
+
         # Torch native and flex attention backends
         if self.attention_backend == "torch_native":
             logger.warning(
@@ -3079,6 +3190,91 @@ class ServerArgs:
             )
             self.enable_mixed_chunk = False
             self.disable_radix_cache = True
+
+    def _validate_dsa_cache_runtime_args(self):
+        if not self.enable_dsa_cache:
+            return
+        if self.speculative_algorithm is not None:
+            raise ValueError(
+                "--enable-dsa-cache permanently supports ordinary M=1 Decode only; "
+                "speculative/MTP/EAGLE decoding is unsupported"
+            )
+        if self.dsa_cache_host_tokens < 0:
+            raise ValueError("DSA Cache Host capacity must be non-negative")
+
+        required_values = {
+            "--attention-backend": (self.attention_backend, "dsa"),
+            "--decode-attention-backend": (
+                self.decode_attention_backend,
+                "dsa_cache",
+            ),
+            "--dsa-prefill-backend": (self.dsa_prefill_backend, "flashmla_kv"),
+            "--dsa-decode-backend": (self.dsa_decode_backend, "flashmla_kv"),
+            "--dsa-topk-backend": (self.dsa_topk_backend, "sgl-kernel"),
+        }
+        for flag, (actual, expected) in required_values.items():
+            if actual != expected:
+                raise ValueError(
+                    f"--enable-dsa-cache requires {flag} {expected}; got {actual!r}"
+                )
+
+        if self.page_size != 64:
+            raise ValueError("--enable-dsa-cache requires --page-size 64")
+        if self.nnodes != 1 or self.pp_size != 1 or self.attn_cp_size != 1:
+            raise ValueError("DSA Cache requires a single node, PP1, and Attention CP1")
+        if self.dp_size == 1:
+            if self.tp_size not in (2, 4, 8):
+                raise ValueError("DSA Cache requires --tp-size 2, 4, or 8")
+        elif self.enable_dp_attention:
+            if self.tp_size != 8 or self.dp_size not in (2, 4, 8):
+                raise ValueError(
+                    "DSA Cache with DP-Attention supports TP8 with DP2, DP4, or DP8"
+                )
+            if self.dsa_cache_host_tokens <= 0:
+                raise ValueError(
+                    "DSA Cache with DP-Attention requires an explicit positive "
+                    "--dsa-cache-host-tokens full-instance budget"
+                )
+        else:
+            raise ValueError(
+                "DSA Cache requires --enable-dp-attention when --dp-size > 1"
+            )
+        if self.enable_mixed_chunk:
+            raise ValueError("--enable-dsa-cache does not support --enable-mixed-chunk")
+        if not self.cuda_graph_bs:
+            raise ValueError("--enable-dsa-cache requires explicit --cuda-graph-bs")
+        if max(self.cuda_graph_bs) > self.max_running_requests:
+            raise ValueError(
+                "--cuda-graph-bs cannot exceed --max-running-requests when "
+                "DSA Cache is enabled"
+            )
+        if self.enable_dp_attention and self.dp_size > 1:
+            local_request_cap = self.max_running_requests // self.dp_size
+            if not any(bs <= local_request_cap for bs in self.cuda_graph_bs):
+                raise ValueError(
+                    "DSA Cache CUDA Graph buckets exceed the per-worker "
+                    "request limit"
+                )
+            if self.dsa_cache_host_tokens_per_dp() <= 0:
+                raise ValueError(
+                    "DSA Cache Host budget is too small for the DPA workers"
+                )
+        attention_tp_size = self.tp_size // self.dp_size
+        max_global_chunk = 8192 * attention_tp_size * self.dp_size
+        if self.chunked_prefill_size > max_global_chunk:
+            raise ValueError(
+                "DSA Cache distributed Prefill supports at most "
+                f"{max_global_chunk} tokens per global chunk (8192 per-rank "
+                f"query rows); got {self.chunked_prefill_size}"
+            )
+        if self.enable_two_batch_overlap:
+            raise ValueError(
+                "DSA Cache distributed Prefill does not support two-batch overlap"
+            )
+        logger.info(
+            "DSA Cache distributed prefill uses the production EAGER path "
+            "(decode keeps its full CUDA graph)."
+        )
 
     def _handle_kv4_compatibility(self):
         """Check FP4 KV cache compatibility with the attention backend"""
@@ -3326,6 +3522,24 @@ class ServerArgs:
             logger.warning(
                 f"DP attention is enabled. The chunked prefill size is adjusted to {self.chunked_prefill_size} to avoid MoE kernel issues. "
             )
+            if self.enable_dsa_cache:
+                local_request_cap = self.max_running_requests // self.dp_size
+                self.cuda_graph_bs = [
+                    bs for bs in self.cuda_graph_bs if bs <= local_request_cap
+                ]
+                self.cuda_graph_max_bs = max(self.cuda_graph_bs)
+                host_tokens_per_dp = self.dsa_cache_host_tokens_per_dp()
+                logger.info(
+                    "DSA Cache DP-Attention: D=%d, W=%d, "
+                    "host_tokens_total=%d, host_tokens_per_dp=%d, "
+                    "request_cap_per_dp=%d, cuda_graph_bs=%s",
+                    self.dp_size,
+                    self.tp_size // self.dp_size,
+                    self.dsa_cache_host_tokens,
+                    host_tokens_per_dp,
+                    local_request_cap,
+                    self.cuda_graph_bs,
+                )
 
         if self.enable_dp_lm_head:
             assert (
@@ -6361,7 +6575,17 @@ class ServerArgs:
             help="A dictionary in JSON string format for hierarchical sparse attention configuration. "
             'Example: \'{"top_k": 2048, "device_buffer_size": 4096, "host_to_device_ratio": 2}\'',
         )
-
+        parser.add_argument(
+            "--enable-dsa-cache",
+            action="store_true",
+            help="Enable distributed DSA Cache for SM90 Prefill and Decode",
+        )
+        parser.add_argument(
+            "--dsa-cache-host-tokens",
+            type=int,
+            default=ServerArgs.dsa_cache_host_tokens,
+            help="Shared Host KV rows per layer (0 uses the GPU KV token capacity)",
+        )
         # LMCache
         parser.add_argument(
             "--enable-lmcache",

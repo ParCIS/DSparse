@@ -5,8 +5,11 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from sglang.srt.configs.model_config import ModelImpl
+from sglang.srt.mem_cache.kv_cache_builder import build_kv_cache
 from sglang.srt.mem_cache.registry import (
     _RADIX_CACHE_REGISTRY,
     TreeCacheBuildContext,
@@ -316,6 +319,77 @@ class TestDefaultRadixCacheFactory(CustomTestCase):
             result = default_radix_cache_factory(ctx)
             RadixCache.assert_called_once_with(ctx.params)
             self.assertIs(result, RadixCache.return_value)
+
+
+class TestDsaRadixTreePageSize(CustomTestCase):
+    def _build(self, tp_size, disable_radix_cache):
+        server_args = SimpleNamespace(
+            disable_radix_cache=disable_radix_cache,
+            enable_dsa_cache=True,
+            disaggregation_decode_enable_radix_cache=False,
+            disaggregation_mode="null",
+            enable_dp_attention=False,
+            radix_eviction_policy="lru",
+            chunked_prefill_size=4096,
+            enable_mamba_extra_buffer=lambda: False,
+            enable_mamba_extra_buffer_lazy=lambda: False,
+        )
+        model_runner = SimpleNamespace(
+            linear_attn_model_spec=None,
+            hybrid_gdn_config=None,
+            mamba2_config=None,
+            kimi_linear_config=None,
+            hybrid_lightning_config=None,
+        )
+        pools = (MagicMock(), MagicMock())
+        tp_worker = SimpleNamespace(
+            is_hybrid_swa=False,
+            model_runner=model_runner,
+            get_memory_pool=lambda: pools,
+        )
+        parallel_state = SimpleNamespace(
+            tp_size=tp_size,
+            tp_rank=0,
+            pp_rank=0,
+            pp_size=1,
+        )
+        cache = MagicMock()
+        with (
+            patch(
+                "sglang.srt.mem_cache.kv_cache_builder.get_resolved_model_impl",
+                return_value=ModelImpl.SGLANG,
+            ),
+            patch(
+                "sglang.srt.mem_cache.kv_cache_builder.create_tree_cache",
+                return_value=cache,
+            ) as create_cache,
+            patch("sglang.srt.mem_cache.kv_cache_builder.init_mm_embedding_cache"),
+        ):
+            build_kv_cache(
+                server_args=server_args,
+                model_config=SimpleNamespace(is_multimodal=False),
+                tp_worker=tp_worker,
+                page_size=64,
+                spec_algorithm=SimpleNamespace(is_eagle=lambda: False),
+                attn_tp_cpu_group=object(),
+                tp_cpu_group=object(),
+                attn_cp_cpu_group=object(),
+                enable_metrics=False,
+                enable_kv_cache_events=False,
+                ps=parallel_state,
+                tp_group=object(),
+                pp_group=SimpleNamespace(cpu_group=object()),
+                enable_hierarchical_cache=False,
+            )
+        return create_cache.call_args.args[0].params.page_size
+
+    def test_tree_uses_one_tp_wide_dsa_block(self):
+        for tp_size in (2, 4, 8):
+            with self.subTest(tp_size=tp_size):
+                self.assertEqual(self._build(tp_size, False), tp_size * 64)
+
+    def test_radix_off_keeps_physical_page_size(self):
+        self.assertEqual(self._build(8, True), 64)
 
 
 if __name__ == "__main__":

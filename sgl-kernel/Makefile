@@ -1,15 +1,35 @@
-.PHONY: help check-deps install-deps tree ln submodule install build clean rebuild test format update
+.PHONY: help check-build-deps check-deps install-deps tree ln submodule install build install-wheel clean rebuild test format update
 
 # ---------------------------
 # Build resource controls
 # ---------------------------
-# By default, build uses all available CPU cores, but users can override:
-#   make build MAX_JOBS=2 CMAKE_BUILD_PARALLEL_LEVEL=2 CMAKE_ARGS="-DSGL_KERNEL_COMPILE_THREADS=1"
+# Use broad translation-unit parallelism without multiplying it by a large
+# number of NVCC frontend threads.  Users can override either dimension.
+#   make build MAX_JOBS=2 CMAKE_BUILD_PARALLEL_LEVEL=2 NVCC_THREADS=1
 NPROC ?= $(shell nproc 2>/dev/null || echo 1)
-MAX_JOBS ?= $(NPROC)
+# Start from half the CPUs, then cap by current MemAvailable using a measured
+# 12 GiB per heavy CUDA translation unit and a 24 GiB host reserve.
+MAX_JOBS ?= $(shell cores=$(NPROC); jobs=$$((cores / 2)); \
+	available_kb=$$(awk '/MemAvailable:/ {print $$2}' /proc/meminfo 2>/dev/null); \
+	if [ "$${available_kb:-0}" -gt 25165824 ]; then \
+		memory_jobs=$$(((available_kb - 25165824) / 12582912)); \
+		[ $$memory_jobs -lt $$jobs ] && jobs=$$memory_jobs; \
+	fi; \
+	[ $$jobs -lt 1 ] && jobs=1; [ $$jobs -gt 32 ] && jobs=32; echo $$jobs)
 CMAKE_BUILD_PARALLEL_LEVEL ?= $(MAX_JOBS)
-UV_BUILD_DIR ?= build
+NVCC_THREADS ?= 2
+SGL_KERNEL_CACHE_ROOT ?= $(abspath ../work_dirs/.cache/sglang-build)
+UV_BUILD_DIR ?= $(SGL_KERNEL_CACHE_ROOT)/build/$(notdir $(abspath ..))/wheel
 CMAKE_POLICY_VERSION_MINIMUM ?= 3.5
+CCACHE_DIR ?= $(SGL_KERNEL_CACHE_ROOT)/ccache
+CCACHE_MAXSIZE ?= 10G
+SGL_KERNEL_FLASHMLA_SOURCE_DIR ?= $(abspath ../3rdparty/FlashMLA)
+SGL_KERNEL_FLASHMLA_ENABLE_SM100 ?= OFF
+CMAKE_ARGS += -DFETCHCONTENT_BASE_DIR=$(UV_BUILD_DIR)/_deps
+CMAKE_ARGS += -DSGL_KERNEL_COMPILE_THREADS=$(NVCC_THREADS)
+CMAKE_ARGS += -DSGL_KERNEL_FLASHMLA_SOURCE_DIR=$(SGL_KERNEL_FLASHMLA_SOURCE_DIR)
+CMAKE_ARGS += -DSGL_KERNEL_FLASHMLA_ENABLE_SM100=$(SGL_KERNEL_FLASHMLA_ENABLE_SM100)
+SGL_KERNEL_PYTHON ?= /usr/bin/python
 
 # Optional GitHub mirror for FetchContent (e.g. internal artifactory).
 # Empty -> CMakeLists.txt default (github.com).
@@ -23,9 +43,14 @@ help: ## Show this help message
 	@echo "Available targets:"
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-20s\033[0m %s\n", $$1, $$2}'
 
-check-deps: ## Check and install required Python formatting dependencies
-	@command -v isort >/dev/null 2>&1 || (echo "Installing isort..." && pip install isort)
-	@command -v black >/dev/null 2>&1 || (echo "Installing black..." && pip install black)
+check-build-deps: ## Check build dependencies in the shared Python
+	@command -v uv >/dev/null 2>&1 || (echo "Missing uv; install it before building" >&2; exit 1)
+	@test -x $(SGL_KERNEL_PYTHON) || (echo "Shared Python not found: $(SGL_KERNEL_PYTHON)" >&2; exit 1)
+	@$(SGL_KERNEL_PYTHON) -c 'import scikit_build_core' 2>/dev/null || (echo "Missing scikit-build-core in $(SGL_KERNEL_PYTHON)" >&2; exit 1)
+
+check-deps: check-build-deps ## Check additional formatting dependencies
+	@command -v isort >/dev/null 2>&1 || (echo "Missing isort; run 'make install-deps'" >&2; exit 1)
+	@command -v black >/dev/null 2>&1 || (echo "Missing black; run 'make install-deps'" >&2; exit 1)
 
 install-deps: ## Install Python formatting tools (isort and black)
 	pip install scikit-build-core isort black
@@ -42,14 +67,22 @@ ln: submodule ## Create compilation database
 install: submodule ## Install package in development mode
 	@pip install -e . --no-build-isolation
 
-build: install-deps submodule ## Build and install wheel package
-	@rm -rf dist/* || true && \
+build: check-build-deps submodule ## Build the wheel package
+	@mkdir -p $(UV_BUILD_DIR) $(CCACHE_DIR) && \
+		ccache --dir $(CCACHE_DIR) --set-config=max_size=$(CCACHE_MAXSIZE) >/dev/null && \
+		rm -rf dist/* && \
+		CCACHE_DIR=$(CCACHE_DIR) \
+		CCACHE_BASEDIR=$(abspath ..) \
+		CCACHE_COMPILERCHECK=content \
+		CCACHE_NOHASHDIR=true \
 		CMAKE_POLICY_VERSION_MINIMUM=$(CMAKE_POLICY_VERSION_MINIMUM) \
 		MAX_JOBS=$(MAX_JOBS) \
 		CMAKE_BUILD_PARALLEL_LEVEL=$(CMAKE_BUILD_PARALLEL_LEVEL) \
 		CMAKE_ARGS="$(CMAKE_ARGS)" \
-		uv build --wheel -Cbuild-dir=$(UV_BUILD_DIR) . --verbose --color=always --no-build-isolation && \
-		pip3 install dist/*whl --force-reinstall --no-deps
+		uv build --python $(SGL_KERNEL_PYTHON) --wheel -Cbuild-dir=$(UV_BUILD_DIR) . --verbose --color=always --no-build-isolation
+
+install-wheel: build ## Install the built wheel into the shared Python user site
+	@$(SGL_KERNEL_PYTHON) -m pip install --user dist/*whl --force-reinstall --no-deps --break-system-packages
 
 clean: ## Remove build artifacts
 	@rm -rf build dist *.egg-info

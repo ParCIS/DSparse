@@ -1,6 +1,7 @@
 import torch
 
 from sglang.srt.sampling.penaltylib.orchestrator import _BatchedPenalizer
+from sglang.srt.utils.common import pinned_tensor_from_list
 
 
 class BatchedPresencePenalizer(_BatchedPenalizer):
@@ -21,15 +22,13 @@ class BatchedPresencePenalizer(_BatchedPenalizer):
             device=self.orchestrator.device,
         )
 
-        self.presence_penalties = (
-            torch.tensor(
-                data=[
-                    req.sampling_params.presence_penalty
-                    for req in self.orchestrator.reqs()
-                ],
-                dtype=torch.float32,
-                device=self.orchestrator.device,
-            )
+        self.presence_penalties = pinned_tensor_from_list(
+            [
+                req.sampling_params.presence_penalty
+                for req in self.orchestrator.reqs()
+            ],
+            dtype=torch.float32,
+            device=self.orchestrator.device,
         ).unsqueeze_(1)
 
     def _cumulate_output_tokens(self, output_ids: torch.Tensor):

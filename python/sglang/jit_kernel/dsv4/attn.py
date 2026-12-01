@@ -51,6 +51,14 @@ def get_paged_mqa_logits_metadata(seq_lens: torch.Tensor, page_size: int, num_sm
     return metadata
 
 
+def update_paged_mqa_logits_metadata(
+    seq_lens: torch.Tensor, metadata: torch.Tensor
+) -> None:
+    """Write the paged-MQA schedule into a fixed CUDA Graph buffer."""
+
+    _jit_metadata_module().run(seq_lens.view(-1), metadata)
+
+
 def fused_store_cache(
     input: torch.Tensor,
     cache: torch.Tensor,

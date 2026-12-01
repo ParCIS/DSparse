@@ -60,6 +60,7 @@ def apply_all():
     _patch_image_processor_kwargs()
     _patch_image_process_cuda_tensor()
     _patch_nemotron_h_pattern()
+    _patch_dsa_layer_type()
 
     # v5 general patches
     _ensure_clean_up_tokenization_compat()
@@ -378,6 +379,23 @@ def _patch_nemotron_h_pattern():
         logger.debug(
             "_patch_nemotron_h_pattern: NemotronHConfig not importable, patch skipped"
         )
+
+
+def _patch_dsa_layer_type():
+    """Allow ``deepseek_sparse_attention`` in transformers < 5.12 ``ALLOWED_LAYER_TYPES``.
+
+    Checkpoints exported with transformers >= 5.12 (e.g. GLM-5.2) include
+    ``layer_types: ["deepseek_sparse_attention", ...]``, which fails strict
+    dataclass validation in transformers 5.8.x unless registered.
+    """
+    try:
+        import transformers.configuration_utils as _cu
+
+        allowed = getattr(_cu, "ALLOWED_LAYER_TYPES", None)
+        if isinstance(allowed, tuple) and "deepseek_sparse_attention" not in allowed:
+            _cu.ALLOWED_LAYER_TYPES = allowed + ("deepseek_sparse_attention",)
+    except ImportError:
+        pass
 
 
 # ---------------------------------------------------------------------------

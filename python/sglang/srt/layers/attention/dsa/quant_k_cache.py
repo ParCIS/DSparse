@@ -2,6 +2,10 @@ import torch
 import triton
 import triton.language as tl
 
+_FP8_E4M3_INFO = torch.finfo(torch.float8_e4m3fn)
+_FP8_MIN = _FP8_E4M3_INFO.min
+_FP8_MAX = _FP8_E4M3_INFO.max
+
 
 def quantize_k_cache(cache_k):
     return _quantize_k_cache_fast_wrapped(cache_k)
@@ -52,6 +56,58 @@ def quantize_k_cache_separate(
 
     return _quantize_k_cache_fast_separate(
         k_nope=k_nope_2d, k_rope=k_rope_2d, group_size=tile_size
+    )
+
+
+def quantize_k_cache_into(
+    k_nope: torch.Tensor,
+    k_rope: torch.Tensor,
+    output: torch.Tensor,
+    group_size: int = 128,
+) -> None:
+    """Pack one Decode step directly into a caller-owned 656-byte buffer."""
+
+    k_nope = k_nope.squeeze(1) if k_nope.ndim == 3 else k_nope
+    k_rope = k_rope.squeeze(1) if k_rope.ndim == 3 else k_rope
+    if (
+        k_nope.dtype != torch.bfloat16
+        or k_rope.dtype != torch.bfloat16
+        or k_nope.shape != (output.shape[0], 512)
+        or k_rope.shape != (output.shape[0], 64)
+        or output.dtype != torch.uint8
+        or output.shape != (k_nope.shape[0], 656)
+        or not output.is_contiguous()
+        or output.device != k_nope.device
+        or output.device != k_rope.device
+        or group_size != 128
+    ):
+        raise ValueError(
+            "Decode fresh KV requires BF16 [B,512]/[B,64] and contiguous "
+            "CUDA uint8 [B,656] output"
+        )
+    if k_nope.stride(1) != 1 or k_rope.stride(1) != 1:
+        raise ValueError("Decode fresh KV inputs must be contiguous in the last dim")
+
+    output_nope_q = output[:, :512].view(torch.float8_e4m3fn)
+    output_nope_s = output[:, 512:528].view(torch.float32)
+    output_rope = output[:, 528:].view(torch.bfloat16)
+    _quantize_k_cache_fast_kernel[(k_nope.shape[0], 5)](
+        output_nope_q,
+        output_nope_s,
+        output_rope,
+        k_nope,
+        k_rope,
+        output_nope_q.stride(0),
+        output_nope_s.stride(0),
+        output_rope.stride(0),
+        k_nope.stride(0),
+        k_rope.stride(0),
+        NUM_NOPE_BLOCKS=4,
+        GROUP_SIZE=group_size,
+        DIM_NOPE=512,
+        DIM_ROPE=64,
+        FP8_MIN=_FP8_MIN,
+        FP8_MAX=_FP8_MAX,
     )
 
 
@@ -180,8 +236,8 @@ def _quantize_k_cache_fast(k_nope, k_rope, group_size: int = 128):
         GROUP_SIZE=group_size,
         DIM_NOPE=dim_nope,
         DIM_ROPE=dim_rope,
-        FP8_MIN=torch.finfo(torch.float8_e4m3fn).min,
-        FP8_MAX=torch.finfo(torch.float8_e4m3fn).max,
+        FP8_MIN=_FP8_MIN,
+        FP8_MAX=_FP8_MAX,
     )
 
     return output
@@ -256,8 +312,8 @@ def _quantize_k_cache_fast_separate(k_nope, k_rope, group_size: int = 128):
         GROUP_SIZE=group_size,
         DIM_NOPE=dim_nope,
         DIM_ROPE=dim_rope,
-        FP8_MIN=torch.finfo(torch.float8_e4m3fn).min,
-        FP8_MAX=torch.finfo(torch.float8_e4m3fn).max,
+        FP8_MIN=_FP8_MIN,
+        FP8_MAX=_FP8_MAX,
     )
 
     # Add middle dimension for compatibility with set_mla_kv_buffer_triton
@@ -296,9 +352,8 @@ def _quantize_k_cache_fast_kernel(
 
         y = tl.load(ptr, mask=mask, other=0.0).to(tl.float32)
 
-        # the ref impl do not have a `tl.maximum(... eps)`, so we remove it here
         y_s = tl.max(tl.abs(y)) / FP8_MAX
-        y_s_inv = 1.0 / y_s
+        y_s_inv = tl.where(y_s > 0.0, 1.0 / y_s, 0.0)
         y_q = tl.clamp(y * y_s_inv, FP8_MIN, FP8_MAX).to(
             output_nope_q_ptr.dtype.element_ty
         )
@@ -322,128 +377,3 @@ def _quantize_k_cache_fast_kernel(
 
         data = tl.load(src_ptr, mask=mask)
         tl.store(dst_ptr, data, mask=mask)
-
-
-if __name__ == "__main__":
-    import dequant_k_cache
-
-    for num_blocks, block_size in [
-        (1, 1),
-        (10, 64),
-    ]:
-        dim_nope_and_rope = 512 + 64
-
-        input_k_cache = torch.randn(
-            (num_blocks, block_size, 1, dim_nope_and_rope),
-            dtype=torch.bfloat16,
-            device="cuda",
-        )
-
-        ref_quant = _quantize_k_cache_ref(input_k_cache)
-        actual_quant = _quantize_k_cache_fast_wrapped(input_k_cache)
-
-        ref_ref_dequant = dequant_k_cache._dequantize_k_cache_slow(ref_quant)
-        ref_actual_dequant = dequant_k_cache._dequantize_k_cache_fast_wrapped(ref_quant)
-        actual_actual_dequant = dequant_k_cache._dequantize_k_cache_fast_wrapped(
-            actual_quant
-        )
-
-        print(f"{ref_ref_dequant=}")
-        print(f"{actual_actual_dequant=}")
-        print(f"{actual_actual_dequant - ref_ref_dequant=}")
-        print(f"{torch.mean(ref_ref_dequant - actual_actual_dequant)=}")
-
-        # TODO too different?
-        torch.testing.assert_close(
-            ref_ref_dequant, ref_actual_dequant, atol=0.2, rtol=0.2
-        )
-        torch.testing.assert_close(
-            ref_ref_dequant, actual_actual_dequant, atol=0.2, rtol=0.2
-        )
-
-        # test dequant_k_cache_paged
-        page_table_1 = torch.arange(
-            num_blocks * block_size, dtype=torch.int32, device="cuda"
-        )
-        actual_dequant_paged = dequant_k_cache.dequantize_k_cache_paged(
-            actual_quant, page_table_1
-        ).reshape(actual_actual_dequant.shape)
-        print(f"{torch.mean(actual_actual_dequant - actual_dequant_paged)=}")
-        torch.testing.assert_close(
-            ref_ref_dequant, actual_dequant_paged, atol=0.2, rtol=0.2
-        )
-
-    print("Passed")
-
-    # Test quantize_k_cache_separate: verify output matches concat path
-    print("\nTesting quantize_k_cache_separate...")
-    for num_tokens in [64, 100]:
-        dim_nope = 512
-        dim_rope = 64
-
-        k_nope = torch.randn(
-            num_tokens, 1, dim_nope, dtype=torch.bfloat16, device="cuda"
-        )
-        k_rope = torch.randn(
-            num_tokens, 1, dim_rope, dtype=torch.bfloat16, device="cuda"
-        )
-
-        # Old path: concat then quantize
-        k_concat = torch.cat([k_nope, k_rope], dim=-1).squeeze(1)  # (num_tokens, 576)
-        old_output = quantize_k_cache(k_concat.unsqueeze(1).unsqueeze(1))  # 4D input
-        old_output = old_output.squeeze(1).squeeze(1)  # Back to (num_tokens, 656)
-
-        # New path: quantize separately
-        nope_part, rope_part = quantize_k_cache_separate(k_nope, k_rope)
-        new_bytes = torch.cat([nope_part.squeeze(1), rope_part.squeeze(1)], dim=-1)
-
-        # Compare byte-level equality
-        old_bytes = old_output.view(torch.uint8)
-
-        if old_bytes.shape != new_bytes.shape:
-            raise RuntimeError(
-                f"Shape mismatch: {old_bytes.shape} vs {new_bytes.shape}"
-            )
-
-        diff_bytes = (old_bytes != new_bytes).sum().item()
-        if diff_bytes > 0:
-            max_diff = (old_bytes.float() - new_bytes.float()).abs().max().item()
-            raise RuntimeError(
-                f"quantize_k_cache_separate output doesn't match concat path: "
-                f"{diff_bytes} differing bytes, max_diff={max_diff}"
-            )
-
-        print(f"  num_tokens={num_tokens}: PASSED (outputs match byte-wise)")
-
-    print("quantize_k_cache_separate tests passed!")
-
-    print("\nDo benchmark...")
-
-    for num_blocks, block_size in [
-        (1, 64),
-        (64, 64),
-        (128, 64),
-        (256, 64),
-        (512, 64),
-        (1024, 64),
-        (2048, 64),
-    ]:
-        dim_nope_and_rope = 512 + 64
-
-        input_k_cache = torch.randn(
-            (num_blocks, block_size, 1, dim_nope_and_rope),
-            dtype=torch.bfloat16,
-            device="cuda",
-        )
-
-        actual_quant = _quantize_k_cache_fast_wrapped(input_k_cache)
-
-        page_table_1 = torch.arange(
-            num_blocks * block_size, dtype=torch.int32, device="cuda"
-        )
-
-        def run_ans():
-            return dequant_k_cache.dequantize_k_cache_paged(actual_quant, page_table_1)
-
-        ans_time: float = triton.testing.do_bench(run_ans, warmup=10, rep=20) / 1000  # type: ignore
-        print(f"seq_kv: {num_blocks * block_size}, time: {ans_time * 1e6: 4.0f} us")

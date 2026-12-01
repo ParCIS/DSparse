@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 import sglang.srt.server_args as server_args_module
+from sglang.srt import environ as environ_module
 from sglang.srt.arg_groups.speculative_hook import handle_speculative_decoding
 from sglang.srt.server_args import PortArgs, ServerArgs, prepare_server_args
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -660,6 +661,175 @@ class TestCutedslMoeMaxNumTokens(unittest.TestCase):
             cuda_graph_max_bs=64,
         )
         self.assertEqual(args.cutedsl_moe_max_num_tokens(), 512)
+
+
+class TestDsaCacheAdmissionArgs(unittest.TestCase):
+    def _runtime_args(self, **overrides):
+        args = ServerArgs(model_path="dummy", enable_dsa_cache=True)
+        values = dict(
+            attention_backend="dsa",
+            decode_attention_backend="dsa_cache",
+            dsa_prefill_backend="flashmla_kv",
+            dsa_decode_backend="flashmla_kv",
+            dsa_topk_backend="sgl-kernel",
+            page_size=64,
+            disable_radix_cache=True,
+            disable_piecewise_cuda_graph=True,
+            enable_mixed_chunk=False,
+            cuda_graph_bs=[1, 8, 16],
+            tp_size=2,
+            max_running_requests=16,
+            chunked_prefill_size=8192,
+        )
+        values.update(overrides)
+        for name, value in values.items():
+            setattr(args, name, value)
+        return args
+
+    def test_runtime_config_is_validated_without_mutation(self):
+        args = self._runtime_args(max_running_requests=16)
+        before = vars(args).copy()
+        args._validate_dsa_cache_runtime_args()
+        self.assertEqual(vars(args), before)
+
+    def test_host_tokens_per_dp_preserves_dp1_fallback(self):
+        args = self._runtime_args(
+            enable_dp_attention=True,
+            dsa_cache_host_tokens=0,
+            max_total_tokens=131072,
+        )
+        args._validate_dsa_cache_runtime_args()
+        self.assertEqual(args.dsa_cache_host_tokens_per_dp(), 131072)
+
+    def test_dpa_splits_host_tokens_and_clips_graph_buckets(self):
+        for dp_size, expected_tokens, expected_chunk, expected_graph_bs in (
+            (2, 526336, 32768, [1, 2, 4, 8]),
+            (4, 263168, 16384, [1, 2, 4]),
+            (8, 131584, 8192, [1, 2]),
+        ):
+            with self.subTest(dp_size=dp_size):
+                args = self._runtime_args(
+                    enable_dp_attention=True,
+                    tp_size=8,
+                    dp_size=dp_size,
+                    dsa_cache_host_tokens=1052735,
+                    chunked_prefill_size=65536,
+                    cuda_graph_bs=[1, 2, 4, 8, 16],
+                    cuda_graph_max_bs=16,
+                )
+                args._validate_dsa_cache_runtime_args()
+                self.assertEqual(args.dsa_cache_host_tokens_per_dp(), expected_tokens)
+
+                args._handle_data_parallelism()
+                self.assertEqual(args.chunked_prefill_size, expected_chunk)
+                self.assertEqual(args.cuda_graph_bs, expected_graph_bs)
+                self.assertEqual(args.cuda_graph_max_bs, expected_graph_bs[-1])
+
+    def test_dpa_requires_explicit_host_tokens(self):
+        with self.assertRaisesRegex(ValueError, "explicit positive"):
+            self._runtime_args(
+                enable_dp_attention=True,
+                tp_size=8,
+                dp_size=2,
+                dsa_cache_host_tokens=0,
+            )._validate_dsa_cache_runtime_args()
+
+    def test_dpa_rejects_unsupported_topologies(self):
+        invalid = (
+            {"enable_dp_attention": True, "tp_size": 8, "dp_size": 2, "nnodes": 2},
+            {"enable_dp_attention": True, "tp_size": 8, "dp_size": 2, "pp_size": 2},
+            {
+                "enable_dp_attention": True,
+                "tp_size": 8,
+                "dp_size": 2,
+                "attn_cp_size": 2,
+            },
+        )
+        for overrides in invalid:
+            with self.subTest(overrides=overrides), self.assertRaises(ValueError):
+                self._runtime_args(
+                    dsa_cache_host_tokens=1052672,
+                    **overrides,
+                )._validate_dsa_cache_runtime_args()
+
+    def test_defaults_fill_unset_flags(self):
+        args = ServerArgs(model_path="dummy", enable_dsa_cache=True)
+        args._apply_dsa_cache_defaults()
+        self.assertEqual(args.attention_backend, "dsa")
+        self.assertEqual(args.decode_attention_backend, "dsa_cache")
+        self.assertEqual(args.kv_cache_dtype, "fp8_e4m3")
+        self.assertEqual(args.dsa_prefill_backend, "flashmla_kv")
+        self.assertEqual(args.dsa_decode_backend, "flashmla_kv")
+        self.assertEqual(args.max_running_requests, 64)
+        self.assertFalse(args.disable_radix_cache)
+        self.assertTrue(args.disable_piecewise_cuda_graph)
+        # The graph ladder is claimed inside _handle_gpu_memory_settings,
+        # before the generic (cuda_graph_max_bs-capped) ladder fills it.
+        self.assertEqual(args._dsa_cache_graph_ladder(), [1, 2, 4, 8, 16, 32, 64])
+
+    def test_graph_ladder_scales_above_64_and_respects_cap(self):
+        args = self._runtime_args(max_running_requests=128, cuda_graph_max_bs=None)
+        self.assertEqual(args._dsa_cache_graph_ladder(), [1, 2, 4, 8, 16, 32, 64, 128])
+        args.cuda_graph_max_bs = 64
+        self.assertEqual(args._dsa_cache_graph_ladder(), [1, 2, 4, 8, 16, 32, 64])
+
+    def test_defaults_keep_explicit_user_values(self):
+        args = self._runtime_args(
+            max_running_requests=8, dsa_prefill_backend="flashmla_kv"
+        )
+        args._apply_dsa_cache_defaults()
+        self.assertEqual(args.max_running_requests, 8)
+        self.assertEqual(args.attention_backend, "dsa")
+
+    def test_runtime_config_rejects_implicit_overrides(self):
+        invalid = {
+            "decode_attention_backend": None,
+            "page_size": 1,
+            "enable_mixed_chunk": True,
+            "cuda_graph_bs": [1, 32],
+            "max_running_requests": 0,
+        }
+        for name, value in invalid.items():
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                self._runtime_args(**{name: value})._validate_dsa_cache_runtime_args()
+
+    def test_radix_cache_allowed_with_dsa_cache(self):
+        self._runtime_args(
+            disable_radix_cache=False,
+            tp_size=2,
+            max_running_requests=16,
+            chunked_prefill_size=4096,
+        )._validate_dsa_cache_runtime_args()
+
+    def test_runtime_config_rejects_speculative_decode(self):
+        with self.assertRaisesRegex(ValueError, "ordinary M=1 Decode only"):
+            self._runtime_args(
+                speculative_algorithm="EAGLE"
+            )._validate_dsa_cache_runtime_args()
+
+    def test_distributed_prefill_defaults_to_isolated_eager(self):
+        args = self._runtime_args(
+            tp_size=2,
+            chunked_prefill_size=8192,
+            disable_piecewise_cuda_graph=False,
+        )
+        args._apply_dsa_cache_defaults()
+
+        self.assertTrue(args.disable_piecewise_cuda_graph)
+
+    def test_distributed_prefill_pcg_envs_are_deprecated_and_ignored(self):
+        for name in (
+            "SGLANG_ENABLE_EXPERIMENTAL_DSA_DIST_PREFILL_PCG",
+            "SGLANG_DSA_DIST_PCG",
+        ):
+            with self.subTest(name=name), patch.dict(os.environ, {name: "1"}):
+                with self.assertWarnsRegex(UserWarning, "has been deprecated"):
+                    environ_module._print_deprecated_env(name)
+                args = self._runtime_args(
+                    disable_piecewise_cuda_graph=False,
+                )
+                args._apply_dsa_cache_defaults()
+                self.assertTrue(args.disable_piecewise_cuda_graph)
 
 
 class TestSamplingBackendTokenOracleEnvGate(CustomTestCase):

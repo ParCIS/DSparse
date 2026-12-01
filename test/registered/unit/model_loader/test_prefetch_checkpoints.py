@@ -14,6 +14,7 @@ import safetensors.torch
 import torch
 
 from sglang.srt.model_loader.weight_utils import (
+    buffered_multi_thread_safetensors_weights_iterator,
     safetensors_weights_iterator,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -49,6 +50,40 @@ class TestPrefetchWeightsIdentical(unittest.TestCase):
             self.assertEqual(set(without.keys()), set(with_pf.keys()))
             for name in without:
                 torch.testing.assert_close(without[name], with_pf[name])
+
+    @patch("torch.distributed.is_initialized", return_value=False)
+    def test_buffered_loader_defers_all_eviction_until_after_iteration(self, _):
+        """Eviction must not happen inside the iterator even when the flag
+        is set: the caller defers it until after the full load."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            paths = self._create_safetensors_files(tmpdir, num_shards=2)
+            with patch(
+                "sglang.srt.model_loader.weight_utils._drop_file_cache_after_load"
+            ) as drop_cache:
+                list(
+                    buffered_multi_thread_safetensors_weights_iterator(
+                        paths,
+                        max_workers=1,
+                        drop_cache_after_load=True,
+                    )
+                )
+                drop_cache.assert_not_called()
+
+    @patch("torch.distributed.is_initialized", return_value=False)
+    def test_buffered_loader_keeps_cache_when_drop_is_disabled(self, _):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            paths = self._create_safetensors_files(tmpdir, num_shards=2)
+            with patch(
+                "sglang.srt.model_loader.weight_utils._drop_file_cache_after_load"
+            ) as drop_cache:
+                list(
+                    buffered_multi_thread_safetensors_weights_iterator(
+                        paths,
+                        max_workers=1,
+                        drop_cache_after_load=False,
+                    )
+                )
+                drop_cache.assert_not_called()
 
 
 if __name__ == "__main__":

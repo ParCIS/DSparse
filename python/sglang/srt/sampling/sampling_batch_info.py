@@ -11,6 +11,10 @@ from sglang.srt.sampling.custom_logit_processor import CustomLogitProcessor
 from sglang.srt.sampling.penaltylib.repetition_penalty import apply_scaling_penalties
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.server_args import get_global_server_args
+from sglang.srt.utils.common import (
+    is_pin_memory_available,
+    pinned_tensor_from_list,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -79,22 +83,24 @@ class SamplingBatchInfo:
 
         reqs = batch.reqs
         device = batch.device
-        temperatures = torch.tensor(
+        pin_memory = is_pin_memory_available(device)
+
+        temperatures = pinned_tensor_from_list(
             [r.sampling_params.temperature for r in reqs],
             dtype=torch.float,
             device=device,
         ).view(-1, 1)
-        top_ps = torch.tensor(
+        top_ps = pinned_tensor_from_list(
             [r.sampling_params.top_p for r in reqs], dtype=torch.float, device=device
         )
-        top_ks = torch.tensor(
+        top_ks = pinned_tensor_from_list(
             [r.sampling_params.top_k for r in reqs], dtype=torch.int32, device=device
         )
-        min_ps = torch.tensor(
+        min_ps = pinned_tensor_from_list(
             [r.sampling_params.min_p for r in reqs], dtype=torch.float, device=device
         )
         sampling_seed = (
-            torch.tensor(
+            pinned_tensor_from_list(
                 [
                     (
                         r.sampling_params.sampling_seed
@@ -112,11 +118,14 @@ class SamplingBatchInfo:
 
         logit_bias = None
         if any(r.sampling_params.logit_bias is not None for r in reqs):
-            logit_bias = torch.zeros(len(reqs), vocab_size, device=device)
+            logit_bias_cpu = torch.zeros(
+                len(reqs), vocab_size, pin_memory=pin_memory
+            )
             for i, r in enumerate(reqs):
                 if r.sampling_params.logit_bias is not None:
                     for key, value in r.sampling_params.logit_bias.items():
-                        logit_bias[i, int(key)] = value
+                        logit_bias_cpu[i, int(key)] = value
+            logit_bias = logit_bias_cpu.to(device, non_blocking=True)
 
         # Check if any request has custom logit processor
         has_custom_logit_processor = (
@@ -140,7 +149,9 @@ class SamplingBatchInfo:
                     # The deserialized custom logit processor object
                     CustomLogitProcessor.from_str(processor_str),
                     # The mask tensor for the requests that use this custom logit processor
-                    torch.zeros(len(reqs), dtype=torch.bool)
+                    torch.zeros(
+                        len(reqs), dtype=torch.bool, pin_memory=pin_memory
+                    )
                     .scatter_(0, torch.tensor(true_indices), True)
                     .to(device, non_blocking=True),
                 )

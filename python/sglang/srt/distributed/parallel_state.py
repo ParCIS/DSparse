@@ -104,6 +104,32 @@ class P2PWork:
     payload: Optional[torch.Tensor]
 
 
+@dataclass(frozen=True)
+class GraphAllToAllPlan:
+    """Fixed-address PyNccl A2A captured as grouped send/recv operations."""
+
+    communicator: Any
+    input_chunks: Tuple[torch.Tensor, ...]
+    output_chunks: Tuple[torch.Tensor, ...]
+    rank: int
+
+    def run(self) -> None:
+        communicator = self.communicator
+        with communicator.change_state(enable=True):
+            communicator.group_start()
+            for peer, (send, recv) in enumerate(
+                zip(self.input_chunks, self.output_chunks)
+            ):
+                if peer == self.rank:
+                    continue
+                if send.numel():
+                    communicator.send(send, peer)
+                if recv.numel():
+                    communicator.recv(recv, peer)
+            communicator.group_end()
+        self.output_chunks[self.rank].copy_(self.input_chunks[self.rank])
+
+
 def _split_tensor_dict(
     tensor_dict: Dict[str, Union[torch.Tensor, Any]],
 ) -> Tuple[List[Tuple[str, Any]], List[torch.Tensor]]:
@@ -795,6 +821,63 @@ class GroupCoordinator:
             output.copy_(input)
             return
         reg_all_to_all_single(output, input, group_name=self.unique_name)
+
+    def make_graph_all_to_all_plan(
+        self,
+        input: torch.Tensor,
+        output: torch.Tensor,
+        input_split_sizes: Optional[List[int]] = None,
+        output_split_sizes: Optional[List[int]] = None,
+    ) -> GraphAllToAllPlan:
+        """Bind a CUDA-Graph-safe A2A to fixed buffers and static splits."""
+        if self.world_size <= 1:
+            raise ValueError("graph A2A requires world_size > 1")
+        if self.pynccl_comm is None or not self.pynccl_comm.available:
+            raise RuntimeError("graph A2A requires an available PyNccl communicator")
+        if not input.is_cuda or not output.is_cuda:
+            raise ValueError("graph A2A buffers must be CUDA tensors")
+        if input.device != self.device or output.device != self.device:
+            raise ValueError("graph A2A buffers must use the coordinator device")
+        if not input.is_contiguous() or not output.is_contiguous():
+            raise ValueError("graph A2A buffers must be contiguous")
+        if input.dtype != output.dtype or input.shape[1:] != output.shape[1:]:
+            raise ValueError(
+                "graph A2A input/output trailing shape and dtype must match"
+            )
+        in_splits = (
+            [input.size(0) // self.world_size] * self.world_size
+            if input_split_sizes is None
+            else list(input_split_sizes)
+        )
+        out_splits = (
+            [output.size(0) // self.world_size] * self.world_size
+            if output_split_sizes is None
+            else list(output_split_sizes)
+        )
+        if (
+            len(in_splits) != self.world_size
+            or len(out_splits) != self.world_size
+            or sum(in_splits) != input.size(0)
+            or sum(out_splits) != output.size(0)
+        ):
+            raise ValueError("graph A2A split sizes do not cover the bound buffers")
+        if in_splits[self.rank_in_group] != out_splits[self.rank_in_group]:
+            raise ValueError("graph A2A self-send and self-receive sizes differ")
+
+        def chunks(tensor: torch.Tensor, sizes: List[int]) -> Tuple[torch.Tensor, ...]:
+            offset = 0
+            result = []
+            for size in sizes:
+                result.append(tensor.narrow(0, offset, size))
+                offset += size
+            return tuple(result)
+
+        return GraphAllToAllPlan(
+            communicator=self.pynccl_comm,
+            input_chunks=chunks(input, in_splits),
+            output_chunks=chunks(output, out_splits),
+            rank=self.rank_in_group,
+        )
 
     def reduce_scatter(
         self,
@@ -1847,6 +1930,7 @@ def initialize_model_parallel(
     backend: Optional[str] = None,
     duplicate_tp_group: bool = False,
     enable_symm_mem: bool = False,
+    use_pynccl_for_attention_tp: bool = False,
     recovered_rank: bool = False,
 ) -> None:
     """
@@ -1865,6 +1949,8 @@ def initialize_model_parallel(
             parallelism.
         moe_data_model_parallel_size: number of GPUs used for moe data
             parallelism.
+        use_pynccl_for_attention_tp: initialize PyNccl on attention TP
+            subgroups that need direct collectives.
 
     Let's say we have a total of 8 GPUs denoted by g0 ... g7 and we
     use 2 GPUs to parallelize the model tensor, and 4 GPUs to parallelize
@@ -2009,7 +2095,11 @@ def initialize_model_parallel(
             group_ranks,
             get_world_group().local_rank,
             backend,
-            use_pynccl=SYNC_TOKEN_IDS_ACROSS_TP or enable_symm_mem,
+            use_pynccl=(
+                SYNC_TOKEN_IDS_ACROSS_TP
+                or enable_symm_mem
+                or use_pynccl_for_attention_tp
+            ),
             use_mscclpp_allreduce=False,
             use_custom_allreduce=False,
             use_torch_symm_mem_allreduce=False,

@@ -38,6 +38,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
 from sglang.srt.layers.quantization.int8_utils import (
     block_dequant as int8_block_dequant,
 )
+from sglang.srt.layers.dp_attention import get_attention_tp_group
 from sglang.srt.layers.utils import get_layer_id
 from sglang.srt.model_loader.utils import (
     maybe_executor_submit,
@@ -151,11 +152,22 @@ class DeepseekV2WeightLoaderMixin:
             assert self.num_fused_shared_experts == 1
             log_info_on_rank0(logger, "Shared experts fusion optimization enabled.")
 
-        with concurrent.futures.ThreadPoolExecutor() as executor:
+        # O(1) lookup table for the common "experts.<id>.<proj>." pattern so
+        # models with 256+ experts do not linearly scan 768+ mappings per tensor.
+        expert_weight_map = {
+            weight_name: (param_name, weight_name, expert_id, shard_id)
+            for param_name, weight_name, expert_id, shard_id in expert_params_mapping
+        }
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
             futures = []
             params_dict = dict(self.named_parameters())
             weight_names = []
             for name, loaded_weight in weights:
+                if len(futures) >= 4096:
+                    for fut in futures[:2048]:
+                        fut.result()
+                    del futures[:2048]
                 use_async_loading = should_async_load(loaded_weight)
                 layer_id = get_layer_id(name)
                 if (
@@ -236,10 +248,21 @@ class DeepseekV2WeightLoaderMixin:
                     )
                     break
                 else:
-                    for mapping in expert_params_mapping:
-                        param_name, weight_name, expert_id, shard_id = mapping
-                        if weight_name not in name:
-                            continue
+                    matched_mapping = None
+                    expert_idx = name.find("experts.")
+                    if expert_idx != -1:
+                        parts = name[expert_idx:].split(".", 3)
+                        if len(parts) >= 4:
+                            matched_mapping = expert_weight_map.get(
+                                f"{parts[0]}.{parts[1]}.{parts[2]}."
+                            )
+                        if matched_mapping is None:
+                            for mapping in expert_params_mapping:
+                                if mapping[1] in name:
+                                    matched_mapping = mapping
+                                    break
+                    if matched_mapping is not None:
+                        param_name, weight_name, expert_id, shard_id = matched_mapping
                         if _is_npu:
                             name = name.replace("weight_packed", "weight")
                         name = name.replace(weight_name, param_name)
@@ -262,7 +285,6 @@ class DeepseekV2WeightLoaderMixin:
                                 "expert_id": expert_id,
                             },
                         )
-                        break
                     else:
                         # Skip loading extra bias for GPTQ models.
                         if name.endswith(".bias") and name not in params_dict:
@@ -356,6 +378,21 @@ class DeepseekV2WeightLoaderMixin:
                                 # model.decoder.self_attn.attn_mqa.k_scale
                                 logger.warning(f"{name} not found in params_dict.")
                                 continue
+                            full_q_name = name.replace(
+                                ".q_b_proj.", ".q_b_proj_full."
+                            )
+                            if full_q_name != name and full_q_name in params_dict:
+                                full_param = params_dict[full_q_name]
+                                full_loader = getattr(
+                                    full_param, "weight_loader", default_weight_loader
+                                )
+                                maybe_executor_submit(
+                                    executor=executor,
+                                    futures=futures,
+                                    use_async=use_async_loading,
+                                    func=full_loader,
+                                    func_args=(full_param, loaded_weight),
+                                )
                             param = params_dict[name]
                             weight_loader = getattr(
                                 param, "weight_loader", default_weight_loader
@@ -444,7 +481,56 @@ class DeepseekV2WeightLoaderMixin:
                 else self.model.decoder.self_attn
             )
 
-            if hasattr(self_attn.kv_b_proj, "qweight"):
+            if hasattr(self_attn.kv_b_proj, "weight_packed"):
+                # compressed-tensors pack-quantized kv_b_proj: dequantize for MLA
+                # absorption just like the AWQ branch below.
+                from compressed_tensors.compressors.pack_quantized.helpers import (
+                    unpack_from_int32,
+                )
+                from compressed_tensors.quantization import (
+                    QuantizationArgs,
+                    QuantizationStrategy,
+                    QuantizationType,
+                    dequantize,
+                )
+
+                proj = self_attn.kv_b_proj
+                scheme = proj.scheme
+                bits = 32 // scheme.pack_factor
+                n = proj.weight_packed.shape[0]
+                k = proj.weight_packed.shape[1] * (32 // bits)
+                q = unpack_from_int32(
+                    proj.weight_packed, bits, torch.Size((n, k)), packed_dim=1
+                )
+                zp = (
+                    unpack_from_int32(
+                        proj.weight_zero_point,
+                        bits,
+                        torch.Size(proj.weight_scale.shape),
+                        packed_dim=0,
+                    )
+                    if getattr(proj, "weight_zero_point", None) is not None
+                    else None
+                )
+                qargs = QuantizationArgs(
+                    num_bits=bits,
+                    type=QuantizationType.INT,
+                    symmetric=bool(getattr(scheme, "symmetric", zp is None)),
+                    strategy=QuantizationStrategy(scheme.strategy),
+                    group_size=(
+                        scheme.group_size
+                        if getattr(scheme, "group_size", -1) > 0
+                        else None
+                    ),
+                )
+                w = dequantize(
+                    q,
+                    proj.weight_scale,
+                    zp,
+                    args=qargs,
+                    dtype=proj.weight_scale.dtype,
+                )
+            elif hasattr(self_attn.kv_b_proj, "qweight"):
                 # awq compatible, dequantize the weight if supported
                 awq_dequantize_f = awq_dequantize_func()
                 if awq_dequantize_f is not None:
@@ -590,6 +676,7 @@ class DeepseekV2WeightLoaderMixin:
                 self_attn.w_vc = bind_or_assign(self_attn.w_vc, w_vc)
                 if (
                     hasattr(self_attn.kv_b_proj, "weight_scale")
+                    and not hasattr(self_attn.kv_b_proj, "weight_packed")
                     and self_attn.w_scale is None
                 ):
                     self_attn.w_scale = bind_or_assign(
@@ -622,6 +709,120 @@ class DeepseekV2WeightLoaderMixin:
                 )
                 self_attn.w_vc = bind_or_assign(self_attn.w_vc, w_vc.contiguous())
                 self_attn.use_deep_gemm_bmm = True
+
+            if getattr(self_attn, "enable_dsa_cache", False):
+                self._replicate_dsa_cache_weight(
+                    self_attn,
+                    weight_attr="w_kc",
+                    full_weight_attr="w_kc_full",
+                    scale_attr="w_scale_k",
+                    full_scale_attr="w_scale_k_full",
+                    full_scalar_scale_attr="w_scale_full",
+                    require_tensor_scale=False,
+                )
+                self._replicate_dsa_cache_weight(
+                    self_attn,
+                    weight_attr="w_vc",
+                    full_weight_attr="w_vc_full",
+                    scale_attr="w_scale_v",
+                    full_scale_attr="w_scale_v_full",
+                    full_scalar_scale_attr="w_scale_vc_scalar_full",
+                    require_tensor_scale=True,
+                )
+
+    @staticmethod
+    def _replicate_dsa_cache_weight(
+        self_attn,
+        *,
+        weight_attr: str,
+        full_weight_attr: str,
+        scale_attr: str,
+        full_scale_attr: str,
+        full_scalar_scale_attr: str,
+        require_tensor_scale: bool,
+    ) -> None:
+        """Gather full-head K-absorb or V-up weights once after checkpoint load.
+
+        After gathering ``*_full``, the local shard attribute is rebound to a
+        zero-copy head slice of the full tensor so sharded and full weights are
+        never resident simultaneously.
+        """
+
+        group = get_attention_tp_group()
+        world_size = group.world_size
+        local_weight = getattr(self_attn, weight_attr)
+        local_scale_block = getattr(self_attn, scale_attr)
+
+        def _should_gather_scalar_scale() -> bool:
+            if local_weight.dtype != torch.float8_e4m3fn:
+                return False
+            if require_tensor_scale:
+                return isinstance(self_attn.w_scale, torch.Tensor)
+            return True
+
+        if world_size == 1:
+            setattr(self_attn, full_weight_attr, local_weight)
+            setattr(self_attn, full_scale_attr, local_scale_block)
+            if _should_gather_scalar_scale():
+                setattr(
+                    self_attn,
+                    full_scalar_scale_attr,
+                    self_attn.w_scale.reshape(1, 1).expand(1, 4).contiguous(),
+                )
+            return
+
+        rank = group.rank_in_group
+        local_heads = local_weight.shape[0]
+        begin = rank * local_heads
+        end = begin + local_heads
+
+        if self_attn.use_deep_gemm_bmm:
+            local = local_weight.contiguous()
+            full = torch.empty(
+                (local.shape[0] * world_size, *local.shape[1:]),
+                dtype=local.dtype,
+                device=local.device,
+            )
+            group.all_gather_into_tensor(full, local)
+            setattr(self_attn, full_weight_attr, full)
+            setattr(self_attn, weight_attr, full[begin:end])
+
+            local_scale = local_scale_block.contiguous()
+            full_scale = torch.empty(
+                (local_scale.shape[0] * world_size, *local_scale.shape[1:]),
+                dtype=local_scale.dtype,
+                device=local_scale.device,
+            )
+            group.all_gather_into_tensor(full_scale, local_scale)
+            setattr(self_attn, full_scale_attr, full_scale)
+            setattr(self_attn, scale_attr, full_scale[begin:end])
+            return
+
+        # The CUDA bmm path stores W in a transposed-contiguous view. Gather
+        # that backing layout and restore the same strides for all heads.
+        local_storage = local_weight.transpose(1, 2).contiguous()
+        full_storage = torch.empty(
+            (local_storage.shape[0] * world_size, *local_storage.shape[1:]),
+            dtype=local_storage.dtype,
+            device=local_storage.device,
+        )
+        group.all_gather_into_tensor(full_storage, local_storage)
+        full = full_storage.transpose(1, 2)
+        setattr(self_attn, full_weight_attr, full)
+        setattr(self_attn, weight_attr, full[begin:end])
+
+        if _should_gather_scalar_scale():
+            # cuBLASLt requires an aligned scalar pointer. Give every rank a
+            # 16-byte row instead of slicing adjacent FP32 values at 4-byte
+            # offsets.
+            local_scale = self_attn.w_scale.reshape(1, 1).expand(1, 4).contiguous()
+            full_scale = torch.empty(
+                (world_size, 4),
+                dtype=local_scale.dtype,
+                device=local_scale.device,
+            )
+            group.all_gather_into_tensor(full_scale, local_scale)
+            setattr(self_attn, full_scalar_scale_attr, full_scale)
 
     @classmethod
     def generate_weight_name_filter(cls, logical_experts_map: Dict[int, List[int]]):

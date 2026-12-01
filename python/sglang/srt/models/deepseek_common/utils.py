@@ -60,6 +60,7 @@ NVFP4_CKPT_FP8_ATTN_QUANT_MODULES = ["q_b_proj"]
 FORWARD_ABSORB_CORE_ATTENTION_BACKENDS = [
     "fa3",
     "dsa",
+    "dsa_cache",
     "nsa",  # Deprecated alias for "dsa"
     "flashinfer",
     "cutlass_mla",

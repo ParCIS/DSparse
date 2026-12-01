@@ -707,6 +707,168 @@ class Indexer(MultiPlatformOp):
             topk_result = torch.cat([topk_result, padding], dim=0)
         return topk_result
 
+    def _get_dsa_cache_owner_scores(
+        self,
+        q_fp8: torch.Tensor,
+        weights: torch.Tensor,
+        owner_cache: torch.Tensor,
+        owner_page_table: torch.Tensor,
+        owner_lengths: torch.Tensor,
+        schedule_metadata: torch.Tensor,
+    ) -> torch.Tensor:
+        """Run DeepGEMM paged MQA logits on owner-sharded pages (Decode)."""
+
+        if not _is_cuda or _is_fp8_fnuz:
+            raise RuntimeError("DSA Cache owner scoring requires CUDA E4M3")
+        if (
+            q_fp8.dim() != 3
+            or weights.dim() != 3
+            or owner_cache.dtype != torch.uint8
+            or owner_cache.dim() != 2
+            or owner_cache.size(1) != 64 * 132
+            or owner_page_table.dtype != torch.int32
+            or owner_page_table.dim() != 2
+            or owner_lengths.dtype != torch.int32
+            or owner_lengths.shape != owner_page_table.shape[:1]
+        ):
+            raise ValueError("invalid owner-sharded DeepGEMM scorer inputs")
+        max_seq_len = owner_page_table.size(1) * 64
+        return deep_gemm.fp8_paged_mqa_logits(
+            q_fp8.unsqueeze(1),
+            owner_cache.view(-1, 64, 1, 132),
+            weights.squeeze(2),
+            owner_lengths.unsqueeze(1),
+            owner_page_table,
+            schedule_metadata,
+            max_seq_len,
+            clean_logits=False,
+        )
+
+    def _gather_dsa_cache_prefill_k(
+        self,
+        owner_cache: torch.Tensor,
+        req_page_table: torch.Tensor,
+        req_owner_lens: torch.Tensor,
+        total_owner_k: int,
+        max_owner_k: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Gather this rank's paged owner K + FP32 scales once per Prefill layer."""
+
+        if not _is_cuda or _is_fp8_fnuz:
+            raise RuntimeError("DSA Cache Prefill scoring requires CUDA E4M3")
+        from sglang.srt.layers.attention.dsa.index_buf_accessor import (
+            _get_k_and_s_triton,
+        )
+
+        k_u8, s_u8 = _get_k_and_s_triton(
+            buf=owner_cache,
+            page_indices=req_page_table,
+            seq_lens=req_owner_lens,
+            seq_len_sum=total_owner_k,
+            max_seq_len=max_owner_k,
+            page_size=64,
+            index_head_dim=self.head_dim,
+        )
+        return (
+            k_u8.view(torch.float8_e4m3fn),
+            s_u8.view(torch.float32).squeeze(-1),
+        )
+
+    def _get_dsa_cache_prefill_scores(
+        self,
+        q_fp8: torch.Tensor,
+        kv_fp8: tuple[torch.Tensor, torch.Tensor],
+        weights: torch.Tensor,
+        ks: torch.Tensor,
+        ke: torch.Tensor,
+    ) -> torch.Tensor:
+        """Run DeepGEMM dense Prefill MQA logits on contiguous gathered owner K."""
+
+        with self._with_real_sm_count():
+            return deep_gemm.fp8_mqa_logits(
+                q_fp8,
+                kv_fp8,
+                weights.squeeze(2),
+                ks,
+                ke,
+                clean_logits=False,
+            )
+
+    def forward_dsa_cache_decode(
+        self,
+        x: torch.Tensor,
+        q_lora: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        layer_id: int,
+        *,
+        owner_cache: torch.Tensor,
+        owner_page_table: torch.Tensor,
+        owner_lengths: torch.Tensor,
+        index_store_locs: torch.Tensor,
+        schedule_metadata: torch.Tensor,
+    ) -> torch.Tensor:
+        """Store this rank's owned K row and return owner-local raw scores."""
+
+        from sglang.srt.layers.attention.dsa.triton_kernel import act_quant
+
+        if isinstance(x, tuple):
+            raise ValueError(
+                "DSA Cache Decode expects the replicated BF16 hidden state"
+            )
+        query, key = self._get_q_k_bf16(
+            q_lora,
+            x,
+            positions,
+            enable_dual_stream=False,
+            forward_batch=forward_batch,
+        )
+        q_fp8, q_scale = act_quant(query, self.block_size, self.scale_fmt)
+        if not can_use_dsa_fused_store(key.dtype, index_store_locs.dtype, page_size=64):
+            raise RuntimeError("DSA Cache Decode requires fused owner Indexer store")
+        fused_store_index_k_cache(key, owner_cache, index_store_locs, 64)
+        weights = self._get_logits_head_gate(x, q_scale)
+        return self._get_dsa_cache_owner_scores(
+            q_fp8,
+            weights,
+            owner_cache,
+            owner_page_table,
+            owner_lengths,
+            schedule_metadata,
+        )
+
+    def prepare_dsa_cache_prefill(
+        self,
+        x: torch.Tensor,
+        q_lora: torch.Tensor,
+        positions: torch.Tensor,
+        owner_rows: torch.Tensor,
+        owner_positions: torch.Tensor,
+        *,
+        owner_cache: torch.Tensor,
+        index_store_locs: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Prepare full-query scorer inputs and publish this rank's owner K."""
+
+        from sglang.srt.layers.attention.dsa.triton_kernel import act_quant
+
+        query, _ = self.wq_b(q_lora)
+        query = rearrange(query, "l (h d) -> l h d", d=self.head_dim)
+        q_rope, _ = torch.split(
+            query, [self.rope_head_dim, self.head_dim - self.rope_head_dim], dim=-1
+        )
+        q_rope, _ = self.rotary_emb(positions, q_rope, q_rope)
+        self._update_rope_guarded(query[..., : self.rope_head_dim], q_rope)
+        query = rotate_activation(query)
+
+        q_fp8, q_scale = act_quant(query, self.block_size, self.scale_fmt)
+        if owner_rows.numel():
+            key = self._get_k_bf16(
+                x.index_select(0, owner_rows), owner_positions, enable_dual_stream=False
+            )
+            fused_store_index_k_cache(key, owner_cache, index_store_locs, 64)
+        return q_fp8, self._get_logits_head_gate(x, q_scale)
+
     def _get_mqa_logits_budget_bytes(self, device_index: int) -> int:
         free_mem_fraction = self._mqa_logits_free_mem_fraction()
         cached_budget = self._mqa_logits_budget_bytes.get(device_index)
@@ -1245,6 +1407,8 @@ class Indexer(MultiPlatformOp):
 
         if out_cache_loc is None:
             out_cache_loc = forward_batch.out_cache_loc
+        token_to_kv_pool = get_token_to_kv_pool()
+        out_cache_loc = token_to_kv_pool.translate_loc_to_device(out_cache_loc)
 
         if (
             _is_cuda
@@ -1252,18 +1416,16 @@ class Indexer(MultiPlatformOp):
             and can_use_dsa_fused_store(
                 key.dtype,
                 out_cache_loc.dtype,
-                get_token_to_kv_pool().page_size,
+                token_to_kv_pool.page_size,
             )
         ):
             # NOTE: wrapper already normalizes shape/contiguity and asserts dtypes.
-            buf = get_token_to_kv_pool().get_index_k_with_scale_buffer(
-                layer_id=layer_id
-            )
+            buf = token_to_kv_pool.get_index_k_with_scale_buffer(layer_id=layer_id)
             fused_store_index_k_cache(
                 key,
                 buf,
                 out_cache_loc,
-                get_token_to_kv_pool().page_size,
+                token_to_kv_pool.page_size,
             )
             return
 
@@ -1273,12 +1435,10 @@ class Indexer(MultiPlatformOp):
         # layout with page_size=1; the same kv_cache.view works for both cases
         # because page_size is 1 there.
         if _use_aiter:
-            page_size = get_token_to_kv_pool().page_size
-            buf = get_token_to_kv_pool().get_index_k_with_scale_buffer(
-                layer_id=layer_id
-            )
+            page_size = token_to_kv_pool.page_size
+            buf = token_to_kv_pool.get_index_k_with_scale_buffer(layer_id=layer_id)
             kv_cache = buf.view(-1, page_size, 132).view(fp8_dtype)
-            out_loc = forward_batch.out_cache_loc
+            out_loc = out_cache_loc
             if not out_loc.is_contiguous():
                 out_loc = out_loc.contiguous()
             indexer_k_quant_and_cache(
@@ -1298,7 +1458,7 @@ class Indexer(MultiPlatformOp):
         if not out_cache_loc.is_contiguous():
             out_cache_loc = out_cache_loc.contiguous()
 
-        get_token_to_kv_pool().set_index_k_scale_buffer(
+        token_to_kv_pool.set_index_k_scale_buffer(
             layer_id=layer_id,
             loc=out_cache_loc,
             index_k=k_fp8,

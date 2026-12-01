@@ -113,6 +113,15 @@ def create_dsa_backend(runner):
     return DeepseekSparseAttnBackend(runner)
 
 
+@register_attention_backend("dsa_cache")
+def create_dsa_cache_backend(runner):
+    from sglang.srt.layers.attention.dsa_cache_backend import (
+        DSACacheAttentionBackend,
+    )
+
+    return DSACacheAttentionBackend(runner)
+
+
 @register_attention_backend("nsa")
 def _create_nsa_compat(runner):
     warnings.warn(

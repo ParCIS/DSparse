@@ -26,6 +26,9 @@ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3")
 # CUDA
 enable_language(CUDA)
 find_package(CUDAToolkit REQUIRED)
+if(EXISTS "${CUDAToolkit_INCLUDE_DIRS}/cccl")
+    include_directories(SYSTEM ${CUDAToolkit_INCLUDE_DIRS}/cccl)
+endif()
 set_property(GLOBAL PROPERTY CUDA_SEPARABLE_COMPILATION ON)
 
 message(STATUS "Detected CUDA_VERSION=${CUDA_VERSION}")
@@ -44,6 +47,35 @@ endif()
 # Torch
 find_package(Torch REQUIRED)
 clear_cuda_arches(CMAKE_FLAG)
+
+# Enable the compiler cache before any development-only early return.  Setting
+# compiler launchers is understood by both Ninja and CMake and, unlike wrapping
+# the link rule, only sends compilations through ccache.
+option(ENABLE_CCACHE "Whether to use ccache" ON)
+find_program(CCACHE_FOUND ccache)
+if(CCACHE_FOUND AND ENABLE_CCACHE AND DEFINED ENV{CCACHE_DIR})
+    message(STATUS "Building with CCACHE enabled: $ENV{CCACHE_DIR}")
+    set(CMAKE_CXX_COMPILER_LAUNCHER "${CCACHE_FOUND}")
+    set(CMAKE_CUDA_COMPILER_LAUNCHER "${CCACHE_FOUND}")
+endif()
+
+# The FlashMLA development target is self-contained and uses the CUTLASS
+# submodule from its source checkout.  Avoid populating every sgl-kernel
+# dependency when only this extension is requested.
+option(
+    SGL_KERNEL_FLASHMLA_ONLY
+    "Configure only the FlashMLA extension for local development"
+    OFF
+)
+if(SGL_KERNEL_FLASHMLA_ONLY)
+    set(SGL_KERNEL_COMPILE_THREADS 2 CACHE STRING "CUDA frontend threads")
+    include_directories(
+        ${PROJECT_SOURCE_DIR}/include
+        ${PROJECT_SOURCE_DIR}/csrc
+    )
+    include(${CMAKE_CURRENT_LIST_DIR}/cmake/flashmla.cmake)
+    return()
+endif()
 
 # Third Party repos
 # cutlass
@@ -103,15 +135,6 @@ string(REPLACE
     _mscclpp_cmakelists "${_mscclpp_cmakelists}")
 file(WRITE "${repo-mscclpp_SOURCE_DIR}/CMakeLists.txt" "${_mscclpp_cmakelists}")
 unset(_mscclpp_cmakelists)
-
-# ccache option
-option(ENABLE_CCACHE "Whether to use ccache" ON)
-find_program(CCACHE_FOUND ccache)
-if(CCACHE_FOUND AND ENABLE_CCACHE AND DEFINED ENV{CCACHE_DIR})
-    message(STATUS "Building with CCACHE enabled")
-    set_property(GLOBAL PROPERTY RULE_LAUNCH_COMPILE "ccache")
-    set_property(GLOBAL PROPERTY RULE_LAUNCH_LINK "ccache")
-endif()
 
 # Configure gencode below SM90
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64")

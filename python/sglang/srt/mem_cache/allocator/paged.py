@@ -247,6 +247,23 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         if self.debug_mode:
             assert len(torch.unique(self.free_pages)) == len(self.free_pages)
 
+    def append_free_pages(self, free_page_indices: torch.Tensor):
+        """Return caller-deduped page indices without the torch.unique() in free().
+
+        Use only when the caller can prove the page indices are unique (for
+        example one sample per page); otherwise call free().
+        """
+        if free_page_indices.numel() == 0:
+            return
+
+        if self.need_sort:
+            self.release_pages = torch.cat((free_page_indices, self.release_pages))
+        else:
+            self.free_pages = torch.cat((free_page_indices, self.free_pages))
+
+        if self.debug_mode:
+            assert len(torch.unique(self.free_pages)) == len(self.free_pages)
+
     def clear(self):
         # The padded slot 0 is used for writing dummy outputs from padded tokens.
         self.free_pages = torch.arange(

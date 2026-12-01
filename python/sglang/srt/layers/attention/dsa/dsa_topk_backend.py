@@ -44,6 +44,12 @@ class DSATopKBackend(Enum):
         if self.is_sgl_kernel():
             from sgl_kernel import fast_topk_v2
 
+            # The CUDA top-k ABI consumes int32 metadata. Scheduler tensors are
+            # commonly int64, while graph metadata is already int32; ``to`` is
+            # a no-op in the latter case and keeps the boundary explicit.
+            lengths = lengths.to(dtype=torch.int32)
+            if row_starts is not None:
+                row_starts = row_starts.to(dtype=torch.int32)
             return fast_topk_v2(score, lengths, topk, row_starts=row_starts)
         if self.is_torch():
             return _topk_unfused(
@@ -100,6 +106,11 @@ class DSATopKBackend(Enum):
                     if batch_idx_list is not None
                     else attn_metadata.page_table_1
                 )
+                lengths = lengths.to(dtype=torch.int32)
+                page_table_size_1 = page_table_size_1.to(dtype=torch.int32)
+                cu_seqlens_q_topk = cu_seqlens_q_topk.to(dtype=torch.int32)
+                if row_starts is not None:
+                    row_starts = row_starts.to(dtype=torch.int32)
                 return fast_topk_transform_fused(
                     score=logits,
                     lengths=lengths,
@@ -114,6 +125,10 @@ class DSATopKBackend(Enum):
                         "RAGGED topk_transform requires topk_indices_offset; "
                         "expected extend-without-speculative metadata."
                     )
+                lengths = lengths.to(dtype=torch.int32)
+                topk_indices_offset = topk_indices_offset.to(dtype=torch.int32)
+                if row_starts is not None:
+                    row_starts = row_starts.to(dtype=torch.int32)
                 return fast_topk_transform_ragged_fused(
                     score=logits,
                     lengths=lengths,

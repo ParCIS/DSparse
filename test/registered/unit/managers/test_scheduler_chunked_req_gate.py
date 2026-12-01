@@ -80,6 +80,7 @@ def _scheduler_for_get_next_batch(*, tree_cache, chunked_req) -> Scheduler:
     s.dllm_config = None
     s.dllm_manager = None
     s.enable_hisparse = False
+    s.postfill_offload_admission = None
     s.enable_fpm = False
     s.last_batch = None
     s.require_mlp_sync = False
@@ -163,6 +164,14 @@ class TestStashGatePreservesPrefixIndices(CustomTestCase):
 
         Scheduler.get_next_batch_to_run(s)
         self.assertIsNone(s.chunked_req)
+
+    def test_scheduler_without_dsa_admission_has_no_staged_ready_requests(self):
+        pool = _make_req_to_token_pool(self.NUM_SLOTS, self.MAX_CONTEXT)
+        scheduler = _scheduler_for_get_next_batch(
+            tree_cache=_make_chunk_cache(pool), chunked_req=None
+        )
+
+        self.assertIsNone(Scheduler.get_next_batch_to_run(scheduler))
 
 
 if __name__ == "__main__":

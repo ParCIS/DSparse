@@ -124,6 +124,20 @@ def flatten_arrays_to_int64_tensor(
     return flatten_arrays_to_pinned_cpu(parts, pin).to(device, non_blocking=True)
 
 
+def pinned_tensor_from_list(
+    data: Sequence[float | int], *, dtype: torch.dtype, device
+) -> torch.Tensor:
+    """Build a device tensor from Python scalars via pinned host memory.
+
+    ``torch.tensor(data, device=cuda)`` performs a blocking pageable H2D copy;
+    going through a pinned staging tensor keeps the copy non-blocking so the
+    caller's (possibly overlap-scheduled) stream is not drained.
+    """
+    return torch.tensor(
+        data, dtype=dtype, pin_memory=is_pin_memory_available(device)
+    ).to(device, non_blocking=True)
+
+
 # https://pytorch.org/docs/stable/notes/hip.html#checking-for-hip
 @lru_cache(maxsize=1)
 def is_hip() -> bool:

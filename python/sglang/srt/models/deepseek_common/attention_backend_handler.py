@@ -1,4 +1,5 @@
 from sglang.srt.compilation.piecewise_context_manager import is_in_piecewise_cuda_graph
+from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
 from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
 from sglang.srt.layers.utils.cp_utils import mla_use_prefill_cp
 from sglang.srt.model_executor.forward_context import get_attn_backend
@@ -164,7 +165,16 @@ def handle_attention_dsa(attn, forward_batch):
     backend = get_attn_backend()
     if isinstance(backend, TboAttnBackend):  # if enable tbo, get primary backend
         backend = backend.primary
-    if hasattr(backend, "use_mha") and backend.use_mha:
+    # Hybrid decode/prefill routing wraps the DSA backend. The dispatch method
+    # must read the same active backend that will execute this forward pass;
+    # otherwise short Prefill is prepared as MLA while DSA executes MHA_ONE_SHOT.
+    if isinstance(backend, HybridAttnBackend):
+        return (
+            AttnForwardMethod.MHA_ONE_SHOT
+            if backend.uses_mha(forward_batch.forward_mode)
+            else AttnForwardMethod.MLA
+        )
+    if backend.use_mha:
         return AttnForwardMethod.MHA_ONE_SHOT
     return AttnForwardMethod.MLA
 
@@ -200,6 +210,7 @@ AttentionBackendRegistry.register("trtllm_mla", handle_attention_trtllm_mla)
 AttentionBackendRegistry.register("tokenspeed_mla", handle_attention_tokenspeed_mla)
 AttentionBackendRegistry.register("aiter", handle_attention_aiter)
 AttentionBackendRegistry.register("dsa", handle_attention_dsa)
+AttentionBackendRegistry.register("dsa_cache", _dispatch_mla_subtype)
 AttentionBackendRegistry.register(
     "nsa", handle_attention_dsa
 )  # Deprecated alias; use "dsa"

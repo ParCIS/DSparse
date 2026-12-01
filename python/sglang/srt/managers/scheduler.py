@@ -152,6 +152,9 @@ from sglang.srt.managers.overlap_utils import (
     decide_needs_cpu_seq_lens,
     resolve_forward_inputs,
 )
+from sglang.srt.managers.postfill_offload_admission import (
+    PostfillOffloadAdmission,
+)
 from sglang.srt.managers.prefill_delayer import (
     PrefillDelayer,
     PrefillDelayerSinglePassExecutor,
@@ -346,6 +349,8 @@ class Scheduler(
         self.max_recv_per_poll = envs.SGLANG_SCHEDULER_MAX_RECV_PER_POLL.get()
         self.enable_hisparse = server_args.enable_hisparse
         self.hisparse_coordinator: Optional[HiSparseCoordinator] = None
+        self.dsa_cache_coordinator = None
+        self.postfill_offload_admission: Optional[PostfillOffloadAdmission] = None
 
         # Distributed rank info
         attn_tp_rank, attn_tp_size, attn_dp_rank, attn_dp_size = (
@@ -468,6 +473,8 @@ class Scheduler(
             self.hisparse_coordinator = self.tp_worker.model_runner.hisparse_coordinator
             self.hisparse_coordinator.set_decode_producer_stream(self.forward_stream)
 
+        self.maybe_init_dsa_cache_admission()
+
         if (
             self.server_args.disaggregation_mode == "decode"
             and self.server_args.disaggregation_decode_enable_offload_kvcache
@@ -568,6 +575,27 @@ class Scheduler(
         self.init_batch_result_processor()
 
         self.is_initializing = False
+
+    def maybe_init_dsa_cache_admission(self):
+        if not self.server_args.enable_dsa_cache:
+            return
+        # The coordinator was created inside ModelRunner.initialize() before
+        # CUDA graph capture; the admission wrapper owns the post-Prefill
+        # staging lifecycle on top of it.
+        model_runner = self.tp_worker.model_runner
+        self.dsa_cache_coordinator = model_runner.dsa_cache_coordinator
+        self.postfill_offload_admission = PostfillOffloadAdmission(
+            coordinator=self.dsa_cache_coordinator,
+            req_to_token_pool=self.req_to_token_pool,
+            token_allocator=self.token_to_kv_pool_allocator,
+            producer_stream=self.forward_stream,
+            tree_cache=self.tree_cache,
+        )
+        if not self.server_args.disable_radix_cache:
+            self.token_to_kv_pool_allocator.bind_radix_block_releaser(
+                self.dsa_cache_coordinator.release_radix_blocks
+            )
+        logger.info("DSA Cache post-Prefill Host offload is enabled")
 
     def init_zbal_on_npu(self):
         if _is_npu:
@@ -1747,6 +1775,8 @@ class Scheduler(
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
             tree_cache=self.tree_cache,
             hisparse_coordinator=self.hisparse_coordinator,
+            postfill_offload_admission=self.postfill_offload_admission,
+            dsa_cache_coordinator=self.dsa_cache_coordinator,
             req_to_token_pool=self.req_to_token_pool,
             decode_offload_manager=self.decode_offload_manager,
             metrics_collector=self.metrics_collector,
@@ -2371,11 +2401,18 @@ class Scheduler(
             self.handle_embedding_request(tokenized_req)
 
     def stash_chunked_request(self, req: Req):
-        maybe_cache_unfinished_req(req, self.tree_cache, chunked=True)
+        if self.postfill_offload_admission is not None:
+            # A DSA Radix block must not become visible without its Host and
+            # Indexer resources. Pair each chunk insertion with publication;
+            # finish publication performs the same ordering for Decode blocks.
+            self.postfill_offload_admission.publish_ready_prefix(req, chunked=True)
+        else:
+            maybe_cache_unfinished_req(req, self.tree_cache, chunked=True)
 
-    def _build_hisparse_decode_batch(self, reqs):
-        """Build a ScheduleBatch for hisparse requests transitioning from staging to decode."""
+    def _build_staged_decode_batch(self, reqs):
+        """Build a Decode batch for requests whose Host admission is ready."""
         device = self.device
+        pin_memory = torch.device(device).type == "cuda"
 
         batch = ScheduleBatch.init_new(
             reqs=reqs,
@@ -2386,19 +2423,30 @@ class Scheduler(
             enable_overlap=self.enable_overlap,
             spec_algorithm=self.spec_algorithm,
         )
+        batch.dsa_cache_coordinator = self.dsa_cache_coordinator
 
-        batch.req_pool_indices = torch.tensor(
-            [r.req_pool_idx for r in reqs], dtype=torch.int64, device=device
+        batch.req_pool_indices_cpu = torch.tensor(
+            [r.req_pool_idx for r in reqs],
+            dtype=torch.int64,
+            pin_memory=pin_memory,
+        )
+        batch.req_pool_indices = batch.req_pool_indices_cpu.to(
+            device, non_blocking=True
         )
         seq_lens = [len(r.origin_input_ids) + len(r.output_ids) - 1 for r in reqs]
-        batch.seq_lens = torch.tensor(seq_lens, dtype=torch.int64, device=device)
-        batch.seq_lens_cpu = torch.tensor(seq_lens, dtype=torch.int64)
-        batch.orig_seq_lens = torch.tensor(seq_lens, dtype=torch.int32, device=device)
+        batch.seq_lens_cpu = torch.tensor(
+            seq_lens, dtype=torch.int64, pin_memory=pin_memory
+        )
+        batch.seq_lens = batch.seq_lens_cpu.to(device, non_blocking=True)
+        batch.orig_seq_lens = batch.seq_lens.to(torch.int32)
         batch.seq_lens_sum = sum(seq_lens)
         # Stash last token into relay; resolve_forward_inputs will gather.
-        last_tokens = torch.tensor(
-            [r.output_ids[-1] for r in reqs], dtype=torch.int64, device=device
+        last_tokens_cpu = torch.tensor(
+            [r.output_ids[-1] for r in reqs],
+            dtype=torch.int64,
+            pin_memory=pin_memory,
         )
+        last_tokens = last_tokens_cpu.to(device, non_blocking=True)
         self.future_map.stash(batch.req_pool_indices, last_tokens)
         batch.input_ids = None
 
@@ -2440,21 +2488,25 @@ class Scheduler(
             if self.chunked_req.fill_len > len(self.chunked_req.prefix_indices):
                 self.stash_chunked_request(self.chunked_req)
 
-        # HiSparse has its own prefill-to-decode transition; skip last_batch merge.
+        # Host-staged backends own the Prefill-to-Decode transition.
+        ready_reqs = []
         if self.enable_hisparse:
             ready_reqs = self.hisparse_coordinator.collect_ready_reqs()
-            if len(ready_reqs) > 0:
-                new_batch = self._build_hisparse_decode_batch(ready_reqs)
-                if self.running_batch.is_empty():
-                    self.running_batch = new_batch
-                else:
-                    self.running_batch.merge_batch(new_batch)
-                self.running_batch.hisparse_coordinator = self.hisparse_coordinator
-            # Reset batch_is_full so the scheduler can schedule more prefills.
+        elif self.postfill_offload_admission is not None:
+            ready_reqs = self.postfill_offload_admission.poll_ready()
+        if ready_reqs:
+            new_batch = self._build_staged_decode_batch(ready_reqs)
+            if self.running_batch.is_empty():
+                self.running_batch = new_batch
+            else:
+                self.running_batch.merge_batch(new_batch)
+            self.running_batch.hisparse_coordinator = self.hisparse_coordinator
+        if self.enable_hisparse or self.postfill_offload_admission is not None:
             self.running_batch.batch_is_full = False
 
         if (
             not self.enable_hisparse
+            and self.postfill_offload_admission is None
             and self.last_batch
             and self.last_batch.forward_mode.is_extend()
         ):
@@ -2654,6 +2706,14 @@ class Scheduler(
         mamba_allocator = getattr(self.req_to_token_pool, "mamba_allocator", None)
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
+        capacity_admission = self.postfill_offload_admission
+        if capacity_admission is not None:
+            dsa_capacity_gate = (
+                capacity_admission,
+                capacity_admission.new_prefill_budget(),
+            )
+        else:
+            dsa_capacity_gate = None
         # Get requests from the waiting queue to a new prefill batch
         for req in self.waiting_queue:
             if self.enable_lora and not self._can_schedule_lora_req(req, running_loras):
@@ -2686,6 +2746,11 @@ class Scheduler(
                 )
 
             req.init_next_round_input(self.tree_cache)
+            if dsa_capacity_gate is not None:
+                capacity_admission, capacity_budget = dsa_capacity_gate
+                if not capacity_admission.can_schedule_prefill(req, capacity_budget):
+                    self.running_batch.batch_is_full = True
+                    break
             res = adder.add_one_req(
                 req,
                 has_chunked_req=(self.chunked_req is not None),
@@ -2755,6 +2820,7 @@ class Scheduler(
             self.spec_algorithm,
             chunked_req=self.chunked_req,
         )
+        new_batch.dsa_cache_coordinator = self.dsa_cache_coordinator
 
         new_batch.contains_last_prefill_chunk = (
             self.chunked_req is None or len(can_run_list) != 1
@@ -3003,6 +3069,16 @@ class Scheduler(
         # Place holder handling for pd-disagg decode event loop
         if batch.forward_mode.is_prebuilt():
             return self._run_batch_prebuilt(batch)
+
+        # Distributed prefill stages Host rows inside the forward, so the
+        # admission lease must be reserved before the batch launches.
+        if (
+            self.postfill_offload_admission is not None
+            and batch.forward_mode.is_extend()
+        ):
+            self.postfill_offload_admission.on_distributed_prefill_launch(
+                list(batch.reqs)
+            )
 
         # Run forward
         if self.is_generation:
@@ -3364,6 +3440,8 @@ class Scheduler(
             # HiSparse: staging requests transitioning prefill -> decode
             if self.enable_hisparse:
                 idle &= not self.hisparse_coordinator.has_ongoing_staging()
+            if self.postfill_offload_admission is not None:
+                idle &= not self.postfill_offload_admission.has_pending()
 
             # HiCache: in-flight async ops (GPU↔Host↔L3) must drain before
             # destructive operations like attach/detach/flush_cache.
@@ -3489,6 +3567,8 @@ class Scheduler(
             self.tree_cache.reset()
             self.req_to_token_pool.clear()
             self.token_to_kv_pool_allocator.clear()
+            if self.dsa_cache_coordinator is not None:
+                self.dsa_cache_coordinator.reset_cache_pages()
             self.grammar_manager.clear()
             self.metrics_reporter.reset_metrics()
 
@@ -3657,6 +3737,15 @@ class Scheduler(
             ):
                 release_kv_cache(req, self.tree_cache, is_insert=False)
             logger.debug(f"Abort queued request. {req.rid=}")
+
+        if self.postfill_offload_admission is not None:
+            for req in self.postfill_offload_admission.pending_reqs():
+                if recv_req.abort_all or req.rid.startswith(recv_req.rid):
+                    if self.postfill_offload_admission.abort(req):
+                        self.ipc_channels.send_to_tokenizer.send_output(
+                            AbortReq(rid=req.rid), req
+                        )
+                        logger.debug(f"Abort DSA Cache staging request. {req.rid=}")
 
         # Delete the requests in the grammar queue
         # Abort method 2: call `set_finish_with_abort`
@@ -4074,6 +4163,10 @@ def run_scheduler_process(
                 pass
     finally:
         if scheduler is not None:
+            if scheduler.postfill_offload_admission is not None:
+                scheduler.postfill_offload_admission.close()
+            if scheduler.dsa_cache_coordinator is not None:
+                scheduler.dsa_cache_coordinator.close()
             # FPM has a background ZMQ publisher thread that needs explicit
             # teardown to flush queued metrics and close the socket cleanly.
             scheduler.metrics_reporter._shutdown_fpm()

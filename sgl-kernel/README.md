@@ -26,23 +26,109 @@ Requires
 - scikit-build-core
 - ninja(optional)
 
+### Local DSA-cache development workflow
+
+The H100 development machine uses one shared `/usr/bin/python` environment and
+one compatible shared `sgl_kernel` installation. This repository is the only
+owner of native builds. Other SGLang worktrees select only their upper Python
+source with `PYTHONPATH=<worktree>/python`; they do not rebuild or reinstall
+native dependencies.
+
+The build mode is selected by what changed, not by the desired test name:
+
+| Change or gate | Command | Scope |
+|---|---|---|
+| Direct FlashMLA development | `3rdparty/FlashMLA/tools/build_sm90.sh --verify-incremental` | Direct `flash_mla.cuda` only |
+| SGLang DSA/FlashMLA development | `sgl-kernel/build_flashmla_sm90.sh --verify-incremental` | SGLang `flashmla_ops` only |
+| Full-wheel gate | `make -C sgl-kernel build` | Complete `sgl-kernel` wheel |
+
+Do not run the complete wheel build after every FlashMLA edit. It also compiles
+upstream FA3 and common SM90/SM100 extensions, even though FA3 is not on the
+DSA-cache execution path. Run it once after the FlashMLA-only tests and Python
+lifecycle tests are stable, then immediately verify that a second build performs
+no CUDA compilation.
+
+The Makefile defaults to `/usr/bin/python`. Its persistent wheel build and
+FetchContent `_deps` belong to this repository; ccache is shared. Do not create
+SHA-named dependency directories or copy this native build into baseline
+worktrees.
+
 ### Use Makefile to build from the sgl-kernel source tree
 
 ```bash
 make build
 ```
 
+The regular build uses the persistent directory
+`/sgl-workspace/.cache/sglang-build/build/sglang-dsa-cache/wheel`. CMake keeps
+downloaded dependencies in its `_deps` tree. Reusing this directory preserves
+normal Ninja incremental builds.
+
+Moving an existing wheel from a shared/hashed FetchContent source path into its
+own `_deps` changes Ninja source and output paths and therefore requires one
+full rebuild. Once that migration build succeeds, keep the directory in place;
+normal source edits are incremental and an unchanged build must be a no-op.
+
+Install a completed wheel into the shared Python without changing its other
+dependencies:
+
+```bash
+/usr/bin/python -m pip install --user dist/*.whl --force-reinstall --no-deps --break-system-packages
+```
+
+At runtime, verify that `sys.executable` is `/usr/bin/python` and
+`sgl_kernel.flashmla_ops` is loaded from the shared user-site `sgl_kernel`
+package. Also print `sglang.__file__` to prove which upper SGLang worktree is under test.
+Official, feature-off and feature-on all use this same compatible native
+package; feature-on differs only through its explicit server flags.
+
 ### Limit build resource usage (CPU / parallelism)
 
-By default, `make build` uses all available CPU cores. You can override build parallelism and NVCC compile threads:
+By default, `make build` starts from half the available CPU cores, caps that at
+32 jobs, and reduces it further when current available memory cannot safely
+support that many heavy CUDA translation units. It uses two NVCC frontend
+threads per job. You can override either dimension:
 
 ```bash
 # Limit parallel jobs (controls both make and cmake parallelism)
 make build MAX_JOBS=2
 
 # Additionally limit NVCC internal threads (reduces CPU and peak memory)
-make build MAX_JOBS=2 CMAKE_ARGS="-DSGL_KERNEL_COMPILE_THREADS=1"
+make build MAX_JOBS=2 NVCC_THREADS=1
 ```
+
+CUDA translation units can consume substantially more memory than ordinary C++
+compilation. On the current 64-core, 512 GiB host the verified development
+setting is 24 jobs with two NVCC threads. Lower it only when concurrent jobs
+reduce available memory.
+
+### Fast incremental FlashMLA/DSA development build
+
+For the DSA integration, build only `flashmla_ops` and reuse a persistent,
+machine-wide cache instead of configuring the complete kernel package in a new
+`/tmp` directory each time:
+
+```bash
+./build_flashmla_sm90.sh --verify-incremental
+```
+
+The script builds this repository's `../3rdparty/FlashMLA` source, stores
+Ninja objects under `/sgl-workspace/.cache/sglang-build`, and updates only
+`flashmla_ops` plus its three Python wrappers in the shared package. It
+does not configure unrelated kernel targets. On this host it defaults to 24
+Ninja jobs and two NVCC frontend threads per job. The locations and concurrency
+remain overridable:
+
+```bash
+SGL_KERNEL_CACHE_ROOT=/persistent/sglang-build \
+SGL_KERNEL_BUILD_JOBS=16 \
+SGL_KERNEL_NVCC_THREADS=4 \
+./build_flashmla_sm90.sh
+```
+
+Keep the same build directory for normal edits so Ninja recompiles only changed
+translation units. Remove and reconfigure it only when the Python, CUDA
+toolkit, target architecture, or ABI-affecting CMake options change.
 
 ## Contribution
 

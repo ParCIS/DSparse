@@ -126,6 +126,7 @@ celerybeat.pid
 .env
 .venv
 env/
+!dsparse/env/
 venv/
 ENV/
 env.bak/
@@ -177,6 +178,14 @@ benchmark/mmlu/data.tar
 benchmark/llava_bench/images
 benchmark/llava_bench/mme_pack
 *.jsonl
+# ds_longbench_e2e campaign result sets are versioned on purpose (raw
+# per-request bench records); see experiment/ds_longbench_e2e/results/README.md
+!experiment/ds_longbench_e2e/results/**/*.jsonl
+!experiment/ds_longbench_lt128k_e2e/results/**/*.jsonl
+!experiment/ds_longbench_lt128k_nolimit_e2e/results/**/*.jsonl
+!experiment/ds_longbench_lt128k_nolimit_stress_e2e/results/**/*.jsonl
+!experiment/ds_longbench_lt128k_osl2048_e2e/results/**/*.jsonl
+!experiment/ds_longbench_lt128k_osl2048_uncapped_e2e/results/**/*.jsonl
 tmp*.txt
 /tmp/
 

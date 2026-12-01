@@ -851,6 +851,11 @@ class KVCache(abc.ABC):
     def register_layer_transfer_counter(self, layer_transfer_counter: LayerDoneCounter):
         self.layer_transfer_counter = layer_transfer_counter
 
+    def translate_loc_to_device(self, loc: torch.Tensor) -> torch.Tensor:
+        """Resolve scheduler locations to this pool's physical locations."""
+
+        return loc
+
     def get_cpu_copy(self, indices, mamba_indices=None):
         raise NotImplementedError()
 

@@ -513,10 +513,17 @@ class DeepseekMHAForwardMixin:
         backend = get_attn_backend()
         if isinstance(backend, TboAttnBackend):  # if enable tbo, get primary backend
             backend = backend.primary
-        kv_indices = backend.forward_metadata.page_table_1_flattened
-        assert (
-            kv_indices is not None
-        ), "page_table_1_flattened should have been generated for FP8 MHA path"
+        # Standard DSA backends pre-flatten the one-shot KV indices in their
+        # forward metadata; backends without that field (e.g. HybridAttnBackend
+        # wrapping the DSA-cache backend) build the same flattened per-request
+        # indices from the batch itself.
+        kv_indices = getattr(
+            getattr(backend, "forward_metadata", None),
+            "page_table_1_flattened",
+            None,
+        )
+        if kv_indices is None:
+            kv_indices = forward_batch.fetch_mha_one_shot_kv_indices()
 
         kv_cache_fp8 = get_token_to_kv_pool().get_key_buffer(self.attn_mha.layer_id)
 

@@ -19,6 +19,10 @@ from tokenizers.pre_tokenizers import Whitespace
 from transformers import PreTrainedTokenizerFast
 
 from sglang.benchmark.datasets import DATASET_MAPPING, get_dataset
+from sglang.benchmark.datasets.agentic_trace import (
+    DEFAULT_AGENTIC_OUTPUT_LEN,
+    AgenticTraceDataset,
+)
 from sglang.benchmark.datasets.common import DatasetRow, gen_mm_prompt
 from sglang.benchmark.datasets.custom import sample_custom_requests
 from sglang.benchmark.datasets.generated_shared_prefix import (
@@ -148,6 +152,9 @@ def make_args(**overrides):
         "mooncake_workload": "conversation",
         "speed_bench_category": None,
         "speed_bench_output_len": 512,
+        "dataset_offset": 0,
+        "agentic_max_turns": None,
+        "agentic_routed_dp_size": None,
     }
     args.update(overrides)
     return SimpleNamespace(**args)
@@ -284,6 +291,35 @@ class TestBenchmarkDatasetsAPI(unittest.TestCase):
                 f.write(json.dumps(row) + "\n")
         return str(path)
 
+    def _write_agentic_trace_json(self):
+        trace = {
+            "metadata": {"source": "test"},
+            "conversations": [
+                [
+                    {
+                        "messages": [{"role": "user", "content": "fix the bug"}],
+                        "prompt_tokens": 100,
+                        "session_id": "session-a",
+                    },
+                    {
+                        "messages": [{"role": "user", "content": "tool output"}],
+                        "prompt_tokens": 200,
+                    },
+                ],
+                [
+                    {
+                        "messages": [{"role": "user", "content": "run tests"}],
+                        "prompt_tokens": 50,
+                        "session_id": "session-b",
+                    }
+                ],
+            ],
+        }
+        path = self.tmpdir_path / "agentic_trace.json"
+        with open(path, "w") as output:
+            json.dump(trace, output)
+        return str(path)
+
     async def _collect_mooncake_rows(self, records):
         out = []
         async for row in get_mooncake_request_over_time(
@@ -329,6 +365,24 @@ class TestBenchmarkDatasetsAPI(unittest.TestCase):
         )
         self.assertTrue(all(isinstance(row, DatasetRow) for row in rows_text))
         self.assertTrue(all(isinstance(row.prompt, list) for row in rows_ids))
+
+    def test_sharegpt_random_sampler_preserves_m1b_long_lengths(self):
+        dataset_path = self._write_sharegpt_json()
+        for input_len in (32_768, 65_536):
+            rows = sample_random_requests(
+                input_len=input_len,
+                output_len=256,
+                num_prompts=2,
+                range_ratio=0.0,
+                tokenizer=self.tokenizer,
+                dataset_path=dataset_path,
+                random_sample=True,
+                return_text=False,
+            )
+            self.assertEqual(len(rows), 2)
+            self.assertTrue(all(len(row.prompt) == input_len for row in rows))
+            self.assertTrue(all(row.prompt_len == input_len for row in rows))
+            self.assertTrue(all(row.output_len == 256 for row in rows))
 
     def test_custom_sampler(self):
         dataset_path = self._write_custom_jsonl()
@@ -517,8 +571,30 @@ class TestBenchmarkDatasetsAPI(unittest.TestCase):
         with self.assertRaises(ValueError):
             SpeedBenchDataset.from_args(args)
 
+    def test_agentic_trace_upstream_replay_shape_and_dp_affinity(self):
+        args = make_args(
+            dataset_name="agentic-trace",
+            dataset_path=self._write_agentic_trace_json(),
+            num_prompts=2,
+            sharegpt_output_len=None,
+            agentic_routed_dp_size=8,
+        )
+        rows = AgenticTraceDataset.from_args(args).load(self.tokenizer)
+        self.assertEqual([len(row.prompt) for row in rows], [2, 1])
+        self.assertTrue(
+            all(row.output_len == DEFAULT_AGENTIC_OUTPUT_LEN for row in rows)
+        )
+        self.assertTrue(
+            all(0 <= row.extra_request_body["routed_dp_rank"] < 8 for row in rows)
+        )
+        self.assertNotEqual(
+            rows[0].extra_request_body["routed_dp_rank"],
+            rows[1].extra_request_body["routed_dp_rank"],
+        )
+
     def test_dataset_mapping_and_dispatch(self):
         expected = {
+            "agentic-trace",
             "sharegpt",
             "custom",
             "openai",
@@ -602,6 +678,14 @@ class TestBenchmarkDatasetsAPI(unittest.TestCase):
         )
         self.assertEqual(len(speed_bench_rows), 2)
         self.assertTrue(all(isinstance(row, DatasetRow) for row in speed_bench_rows))
+
+        agentic_args = make_args(
+            dataset_name="agentic-trace",
+            dataset_path=self._write_agentic_trace_json(),
+            num_prompts=2,
+        )
+        agentic_rows = get_dataset(agentic_args, self.tokenizer, model_id="dummy-model")
+        self.assertEqual(len(agentic_rows), 2)
 
     def test_get_dataset_unknown_dataset(self):
         args = make_args(dataset_name="not-a-dataset")

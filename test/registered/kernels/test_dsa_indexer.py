@@ -4,6 +4,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.jit_kernel.fused_store_index_cache import fused_store_index_k_cache
 from sglang.srt.environ import envs
 from sglang.srt.layers import dp_attention as _dp_attn
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -21,6 +22,7 @@ from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
     DSATopKBackend,
     TopkTransformMethod,
 )
+from sglang.srt.layers.attention.dsa.triton_kernel import act_quant
 from sglang.srt.layers.attention.dsa_backend import (
     DeepseekSparseAttnBackend,
     DSAIndexerMetadata,
@@ -334,6 +336,14 @@ class TestDSAIndexer(CustomTestCase):
             if isinstance(module, LinearBase) and not isinstance(module, LayerNorm):
                 if "weights_proj" not in name:
                     module.to(dtype=self.dtype)
+
+        # LinearBase weights are torch.empty in production (checkpoint-loaded);
+        # fill them so value assertions never depend on leftover device memory
+        # (uninitialized bf16/NaN bit patterns poison every downstream compare).
+        with torch.no_grad():
+            for param in indexer.parameters():
+                if param.is_floating_point() and param.numel():
+                    torch.nn.init.normal_(param, mean=0.0, std=0.1)
 
         return indexer
 
@@ -698,6 +708,32 @@ class TestDSAIndexer(CustomTestCase):
             )
         )
 
+    def test_sgl_kernel_fused_topk_normalizes_int64_metadata(self):
+        captured = {}
+
+        def fake_fused_topk(**kwargs):
+            captured.update(kwargs)
+            return torch.zeros((1, 2048), dtype=torch.int32)
+
+        attn_metadata = MagicMock()
+        attn_metadata.page_table_1 = torch.zeros((1, 2048), dtype=torch.int64)
+        with (
+            envs.SGLANG_DSA_FUSE_TOPK.override(True),
+            patch("sgl_kernel.fast_topk_transform_fused", fake_fused_topk),
+        ):
+            DSATopKBackend.SGL_KERNEL.topk_transform(
+                logits=torch.zeros((1, 2048), dtype=torch.float32),
+                lengths=torch.tensor([2048], dtype=torch.int64),
+                topk=2048,
+                topk_transform_method=TopkTransformMethod.PAGED,
+                attn_metadata=attn_metadata,
+                cu_seqlens_q_topk=torch.tensor([0, 1], dtype=torch.int64),
+            )
+
+        self.assertEqual(captured["lengths"].dtype, torch.int32)
+        self.assertEqual(captured["page_table_size_1"].dtype, torch.int32)
+        self.assertEqual(captured["cu_seqlens_q"].dtype, torch.int32)
+
     @patch("sglang.srt.layers.attention.dsa.dsa_indexer.deep_gemm")
     def test_indexer_basic_creation(self, mock_deep_gemm):
         """Test basic indexer creation and initialization."""
@@ -711,6 +747,80 @@ class TestDSAIndexer(CustomTestCase):
         self.assertEqual(indexer.rope_head_dim, self.config["rope_head_dim"])
         self.assertEqual(indexer.index_topk, self.config["index_topk"])
         self.assertEqual(indexer.layer_id, self.config["layer_id"])
+
+    @patch("sglang.srt.layers.attention.dsa.dsa_indexer.deep_gemm")
+    def test_distributed_prefill_owner_only_k_matches_full_projection(
+        self, mock_deep_gemm
+    ):
+        if not self.supports_fp8:
+            self.skipTest("FP8 requires Hopper GPU or newer")
+
+        mock_deep_gemm.get_num_sms.return_value = 132
+        indexer = self._create_indexer(
+            hidden_size=256,
+            index_n_heads=4,
+            q_lora_rank=128,
+        )
+        rows = 9
+        hidden_states = torch.randn(rows, 256, dtype=self.dtype, device=self.device)
+        q_lora = torch.randn(rows, 128, dtype=self.dtype, device=self.device)
+        positions = torch.arange(31, 31 + rows, device=self.device)
+        owner_rows = torch.tensor([1, 4, 8], device=self.device)
+        owner_positions = positions.index_select(0, owner_rows)
+        store_locs = torch.tensor([1, 66, 127], device=self.device)
+        forward_batch = MagicMock(attn_cp_metadata=None)
+
+        full_query, full_key = indexer._get_q_k_bf16(
+            q_lora,
+            hidden_states,
+            positions,
+            enable_dual_stream=False,
+            forward_batch=forward_batch,
+        )
+        expected_q, expected_scale = act_quant(
+            full_query, indexer.block_size, indexer.scale_fmt
+        )
+        expected_weights = indexer._get_logits_head_gate(hidden_states, expected_scale)
+        expected_cache = torch.zeros(
+            (2, 64 * 132), dtype=torch.uint8, device=self.device
+        )
+        fused_store_index_k_cache(
+            full_key.index_select(0, owner_rows), expected_cache, store_locs, 64
+        )
+
+        owner_cache = torch.zeros_like(expected_cache)
+        q_fp8, weights = indexer.prepare_dsa_cache_prefill(
+            hidden_states,
+            q_lora,
+            positions,
+            owner_rows,
+            owner_positions,
+            owner_cache=owner_cache,
+            index_store_locs=store_locs,
+        )
+
+        self.assertTrue(
+            torch.equal(q_fp8.view(torch.uint8), expected_q.view(torch.uint8))
+        )
+        torch.testing.assert_close(weights, expected_weights)
+        self.assertTrue(torch.equal(owner_cache, expected_cache))
+
+        untouched_cache = torch.full_like(expected_cache, 0xA5)
+        empty = torch.empty(0, dtype=torch.long, device=self.device)
+        empty_q, empty_weights = indexer.prepare_dsa_cache_prefill(
+            hidden_states,
+            q_lora,
+            positions,
+            empty,
+            empty,
+            owner_cache=untouched_cache,
+            index_store_locs=empty,
+        )
+        self.assertTrue(
+            torch.equal(empty_q.view(torch.uint8), expected_q.view(torch.uint8))
+        )
+        torch.testing.assert_close(empty_weights, expected_weights)
+        self.assertTrue(torch.all(untouched_cache == 0xA5))
 
     @patch("sglang.srt.layers.attention.dsa.dsa_indexer.deep_gemm")
     @patch("sglang.srt.layers.attention.dsa.triton_kernel.act_quant")

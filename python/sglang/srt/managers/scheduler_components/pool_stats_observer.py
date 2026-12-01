@@ -215,9 +215,10 @@ class SchedulerPoolStatsObserver:
 
     def _get_token_info(self) -> PoolStats:
         available_size = self.token_to_kv_pool_allocator.available_size()
+        total_size = self.token_to_kv_pool_allocator.size
         evictable_size = self.tree_cache.evictable_size()
-        num_used = self.max_total_num_tokens - (available_size + evictable_size)
-        token_usage = num_used / self.max_total_num_tokens
+        num_used = total_size - (available_size + evictable_size)
+        token_usage = num_used / total_size
         return PoolStats(
             full_num_used=num_used,
             full_token_usage=token_usage,

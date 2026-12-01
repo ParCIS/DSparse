@@ -112,6 +112,9 @@ if TYPE_CHECKING:
     from typing import Any, Dict
 
     from sglang.srt.configs.model_config import ModelConfig
+    from sglang.srt.layers.attention.dsa.dsa_cache_coordinator import (
+        DSACacheCoordinator,
+    )
     from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
     from sglang.srt.managers.scheduler_components.metrics_reporter import PrefillStats
     from sglang.srt.session.session_controller import Session
@@ -697,8 +700,8 @@ class Req(ReqDllmMixin):
         # Each decode stage's output ids
         self.output_ids = array("q")
         # Full untruncated sequence: origin + output (+ DLLM mask block).
-        # Rebuilt at the top of each init_next_round_input; admission only
-        # updates fill_len, never mutates this array's length.
+        # Rebuilt at the top of each init_next_round_input and once more when
+        # DSA Cache publishes the final committed prefix.
         self.full_untruncated_fill_ids = array("q")
         self.fill_len: int = 0
 
@@ -1510,14 +1513,18 @@ def release_req(
     token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator,
     tree_cache: BasePrefixCache,
     hisparse_coordinator: Optional[HiSparseCoordinator],
+    dsa_cache_coordinator: Optional["DSACacheCoordinator"] = None,
 ) -> None:
     if hisparse_coordinator is not None and not req.finished():
         hisparse_coordinator.retract_req(req)
+    req_pool_idx = req.req_pool_idx
 
     if server_args.disaggregation_mode == "decode":
         req.offload_kv_cache(req_to_token_pool, token_to_kv_pool_allocator)
     # TODO (csy): for preempted requests, we may want to insert into the tree
     release_kv_cache(req, tree_cache, is_insert=False)
+    if dsa_cache_coordinator is not None:
+        dsa_cache_coordinator.release_if_present(req_pool_idx)
     # NOTE(lsyin): we should use the newly evictable memory instantly.
     num_tokens = remaing_req_count * envs.SGLANG_RETRACT_DECODE_STEPS.get()
     evict_from_tree_cache(tree_cache, num_tokens)
@@ -1533,6 +1540,7 @@ def retract_all(
     token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator,
     tree_cache: BasePrefixCache,
     hisparse_coordinator: Optional[HiSparseCoordinator],
+    dsa_cache_coordinator: Optional["DSACacheCoordinator"] = None,
 ) -> List[Req]:
     retracted_reqs = reqs
     for idx in range(len(reqs)):
@@ -1544,6 +1552,7 @@ def retract_all(
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             tree_cache=tree_cache,
             hisparse_coordinator=hisparse_coordinator,
+            dsa_cache_coordinator=dsa_cache_coordinator,
         )
     return retracted_reqs
 
@@ -1581,6 +1590,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     # HiSparse (engine-level coordinator ref, same across batches)
     hisparse_coordinator: Optional[HiSparseCoordinator] = None
+    dsa_cache_coordinator: Optional["DSACacheCoordinator"] = None
 
     # === Batch-variant scheduler state (per-batch; not read by ForwardBatch) ===
     # Tell whether the current running batch is full so that we can skip
@@ -2357,6 +2367,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
             tree_cache=self.tree_cache,
             hisparse_coordinator=self.hisparse_coordinator,
+            dsa_cache_coordinator=self.dsa_cache_coordinator,
         )
         self.reqs = []
         return retracted_reqs
@@ -2434,6 +2445,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
             tree_cache=self.tree_cache,
             hisparse_coordinator=self.hisparse_coordinator,
+            dsa_cache_coordinator=self.dsa_cache_coordinator,
         )
 
     def prepare_encoder_info_decode(self):

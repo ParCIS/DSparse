@@ -1,28 +1,39 @@
-# flash_mla
-FetchContent_Declare(
-    repo-flashmla
-    URL      https://${GITHUB_ARTIFACTORY}/sgl-project/FlashMLA/archive/df022ebafb88578eab9f0300606ee765608d8b5c.tar.gz
-    URL_HASH SHA256=45992d7de7d051dc897aff33156a2b7515d745fc489008adc7924ab884578d52
+set(
+    SGL_KERNEL_FLASHMLA_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../3rdparty/FlashMLA" CACHE PATH
+    "Path to the in-tree FlashMLA checkout (defaults to ../3rdparty/FlashMLA)"
 )
-FetchContent_Populate(repo-flashmla)
-
-# flashmla submodule pin: NVIDIA/cutlass @ 147f5673d0c1c3dcf66f78d677fd647e4a020219
-FetchContent_Declare(
-    repo-flashmla-cutlass
-    URL      https://${GITHUB_ARTIFACTORY}/NVIDIA/cutlass/archive/147f5673d0c1c3dcf66f78d677fd647e4a020219.tar.gz
-    URL_HASH SHA256=9f6c53320a85b4a570975e557918cde65168cd311f081920446c238437347dc6
-    SOURCE_DIR ${repo-flashmla_SOURCE_DIR}/csrc/cutlass
+get_filename_component(
+    repo-flashmla_SOURCE_DIR
+    "${SGL_KERNEL_FLASHMLA_SOURCE_DIR}"
+    ABSOLUTE
 )
-FetchContent_Populate(repo-flashmla-cutlass)
+if(NOT EXISTS "${repo-flashmla_SOURCE_DIR}/csrc/api/api.cpp")
+    message(FATAL_ERROR "Invalid SGL_KERNEL_FLASHMLA_SOURCE_DIR: ${repo-flashmla_SOURCE_DIR}")
+endif()
+if(NOT EXISTS "${repo-flashmla_SOURCE_DIR}/csrc/cutlass/include/cutlass/cutlass.h")
+    message(FATAL_ERROR "FlashMLA CUTLASS submodule is not initialized (run: git submodule update --init --recursive)")
+endif()
 
 set(FLASHMLA_CUDA_FLAGS
+    "-D_USE_MATH_DEFINES"
+    "-Wno-deprecated-declarations"
+    "-U__CUDA_NO_HALF_OPERATORS__"
+    "-U__CUDA_NO_HALF_CONVERSIONS__"
+    "-U__CUDA_NO_HALF2_OPERATORS__"
+    "-U__CUDA_NO_BFLOAT16_CONVERSIONS__"
     "--expt-relaxed-constexpr"
     "--expt-extended-lambda"
     "--use_fast_math"
+    "--threads=${SGL_KERNEL_COMPILE_THREADS}"
 
     "-Xcudafe=--diag_suppress=177"   # variable was declared but never referenced
 )
 
+option(
+    SGL_KERNEL_FLASHMLA_ENABLE_SM100
+    "Build the FlashMLA SM100/SM103 kernels; disable for SM90-only development"
+    ON
+)
 set(FLASHMLA_ENABLE_SM100 OFF)
 
 # The FlashMLA kernels only work on hopper and require CUDA 12.4 or later.
@@ -33,13 +44,13 @@ if(${CUDA_VERSION} VERSION_GREATER 12.4)
         "-gencode=arch=compute_90a,code=sm_90a"
     )
 endif()
-if(${CUDA_VERSION} VERSION_GREATER 12.8)
+if(${CUDA_VERSION} VERSION_GREATER 12.8 AND SGL_KERNEL_FLASHMLA_ENABLE_SM100)
     list(APPEND FLASHMLA_CUDA_FLAGS
         "-gencode=arch=compute_100a,code=sm_100a"
     )
     set(FLASHMLA_ENABLE_SM100 ON)
 endif()
-if(${CUDA_VERSION} VERSION_GREATER_EQUAL "13.0")
+if(${CUDA_VERSION} VERSION_GREATER_EQUAL "13.0" AND FLASHMLA_ENABLE_SM100)
     # Patch FlashMLA sources for SM103a support.
     # These patches are only needed (and only valid) with CUDA 13+.
 
@@ -101,6 +112,18 @@ set(FlashMLA_SOURCES
     # Compatibility shim for sgl-kernel torch.ops API.
     ${repo-flashmla_SOURCE_DIR}/csrc/python_api.cpp
 
+    # DSA Cache Decode, Prefill, and Host publication.
+    ${repo-flashmla_SOURCE_DIR}/csrc/sm90/dsa_cache/host_kv.cu
+    ${repo-flashmla_SOURCE_DIR}/csrc/sm90/dsa_cache/prefill/planner.cu
+    ${repo-flashmla_SOURCE_DIR}/csrc/sm90/dsa_cache/prefill/interface.cu
+    ${repo-flashmla_SOURCE_DIR}/csrc/sm90/dsa_cache/decode/decode_cache_fill.cu
+    ${repo-flashmla_SOURCE_DIR}/csrc/sm90/dsa_cache/decode/interface.cu
+
+    # Distributed Lightning Indexer and packed output/LSE A2A.
+    ${repo-flashmla_SOURCE_DIR}/csrc/smxx/dsa_distributed/indexer_topk.cu
+    ${repo-flashmla_SOURCE_DIR}/csrc/smxx/dsa_distributed/packed_a2a.cu
+    ${repo-flashmla_SOURCE_DIR}/csrc/smxx/dsa_distributed/host_memory.cpp
+
     # Decode metadata/combine kernels.
     ${repo-flashmla_SOURCE_DIR}/csrc/smxx/decode/get_decoding_sched_meta/get_decoding_sched_meta.cu
     ${repo-flashmla_SOURCE_DIR}/csrc/smxx/decode/combine/combine.cu
@@ -155,6 +178,8 @@ target_compile_options(flashmla_ops PRIVATE
 )
 if(FLASHMLA_ENABLE_SM100)
     target_compile_definitions(flashmla_ops PRIVATE FLASHMLA_ENABLE_SM100)
+else()
+    target_compile_definitions(flashmla_ops PRIVATE FLASH_MLA_DISABLE_SM100)
 endif()
 target_include_directories(flashmla_ops PRIVATE
     ${repo-flashmla_SOURCE_DIR}/csrc
@@ -168,5 +193,10 @@ target_include_directories(flashmla_ops PRIVATE
 target_link_libraries(flashmla_ops PRIVATE ${TORCH_LIBRARIES} c10 cuda)
 
 install(TARGETS flashmla_ops LIBRARY DESTINATION "sgl_kernel")
-
-target_compile_definitions(flashmla_ops PRIVATE)
+install(
+    DIRECTORY
+        ${repo-flashmla_SOURCE_DIR}/dsa_cache
+        ${repo-flashmla_SOURCE_DIR}/distributed
+    DESTINATION "."
+    FILES_MATCHING PATTERN "*.py"
+)
