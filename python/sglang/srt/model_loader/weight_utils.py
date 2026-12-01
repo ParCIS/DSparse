@@ -1061,6 +1061,16 @@ def buffered_multi_thread_safetensors_weights_iterator(
         _prefetch_all_checkpoints(
             sorted(hf_weights_files), num_threads=prefetch_num_threads
         )
+    # Stagger shard order across distributed ranks so TP workers do not fault
+    # the exact same safetensors inode in lockstep on shared/FUSE storage.
+    if torch.distributed.is_initialized() and len(hf_weights_files) > 1:
+        rank = torch.distributed.get_rank()
+        world_size = torch.distributed.get_world_size()
+        if world_size > 1:
+            offset = (rank * len(hf_weights_files)) // world_size
+            hf_weights_files = list(hf_weights_files[offset:]) + list(
+                hf_weights_files[:offset]
+            )
     enable_tqdm = (
         not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
     )

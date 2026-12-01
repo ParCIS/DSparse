@@ -347,16 +347,20 @@ def marlin_moe_permute_scales(
     size_n: int,
     group_size: int,
 ):
-    num_experts = s.shape[0]
-    output = torch.empty(
-        (num_experts, s.shape[1], s.shape[2]),
-        device=s.device,
-        dtype=s.dtype,
+    scale_perm, scale_perm_single = get_scale_perms()
+    perm = (
+        scale_perm
+        if (group_size < size_k and group_size != -1)
+        else scale_perm_single
     )
-
-    for e in range(num_experts):
-        output[e] = marlin_permute_scales(s[e], size_k, size_n, group_size)
-    return output
+    perm_t = torch.tensor(perm, dtype=torch.long, device=s.device)
+    num_experts = s.shape[0]
+    return (
+        s.reshape(num_experts, -1, len(perm))
+        .index_select(-1, perm_t)
+        .reshape(num_experts, -1, size_n)
+        .contiguous()
+    )
 
 
 def marlin_zero_points(
@@ -365,17 +369,19 @@ def marlin_zero_points(
     # Permute zero-points in a similar way to scales, but do not use the
     # "single" permutation, since zero-points are applied on every MMA
     scale_perm, _ = get_scale_perms()
-    zp = zp.reshape((-1, len(scale_perm)))[:, scale_perm]
+    scale_perm_t = torch.tensor(scale_perm, dtype=torch.long, device=zp.device)
+    zp = zp.reshape((-1, len(scale_perm))).index_select(-1, scale_perm_t)
 
     # Interleave column dim (for the dequantize code) and pack it to int32
     if num_bits == 4:
-        interleave = numpy.array([0, 2, 4, 6, 1, 3, 5, 7])
+        interleave = (0, 2, 4, 6, 1, 3, 5, 7)
     elif num_bits == 8:
-        interleave = numpy.array([0, 2, 1, 3])
+        interleave = (0, 2, 1, 3)
     else:
         raise Exception("num_bits must be 4 or 8, got {}".format(num_bits))
 
-    zp = zp.reshape((-1, len(interleave)))[:, interleave].ravel()
+    interleave_t = torch.tensor(interleave, dtype=torch.long, device=zp.device)
+    zp = zp.reshape((-1, len(interleave))).index_select(-1, interleave_t)
     zp = zp.reshape((-1, size_n)).contiguous()
     zp = pack_cols(zp, num_bits, size_k, size_n)
 

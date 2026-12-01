@@ -151,11 +151,22 @@ class DeepseekV2WeightLoaderMixin:
             assert self.num_fused_shared_experts == 1
             log_info_on_rank0(logger, "Shared experts fusion optimization enabled.")
 
-        with concurrent.futures.ThreadPoolExecutor() as executor:
+        # O(1) lookup table for the common "experts.<id>.<proj>." pattern so
+        # models with 256+ experts do not linearly scan 768+ mappings per tensor.
+        expert_weight_map = {
+            weight_name: (param_name, weight_name, expert_id, shard_id)
+            for param_name, weight_name, expert_id, shard_id in expert_params_mapping
+        }
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
             futures = []
             params_dict = dict(self.named_parameters())
             weight_names = []
             for name, loaded_weight in weights:
+                if len(futures) >= 4096:
+                    for fut in futures[:2048]:
+                        fut.result()
+                    del futures[:2048]
                 use_async_loading = should_async_load(loaded_weight)
                 layer_id = get_layer_id(name)
                 if (
@@ -236,10 +247,21 @@ class DeepseekV2WeightLoaderMixin:
                     )
                     break
                 else:
-                    for mapping in expert_params_mapping:
-                        param_name, weight_name, expert_id, shard_id = mapping
-                        if weight_name not in name:
-                            continue
+                    matched_mapping = None
+                    expert_idx = name.find("experts.")
+                    if expert_idx != -1:
+                        parts = name[expert_idx:].split(".", 3)
+                        if len(parts) >= 4:
+                            matched_mapping = expert_weight_map.get(
+                                f"{parts[0]}.{parts[1]}.{parts[2]}."
+                            )
+                        if matched_mapping is None:
+                            for mapping in expert_params_mapping:
+                                if mapping[1] in name:
+                                    matched_mapping = mapping
+                                    break
+                    if matched_mapping is not None:
+                        param_name, weight_name, expert_id, shard_id = matched_mapping
                         if _is_npu:
                             name = name.replace("weight_packed", "weight")
                         name = name.replace(weight_name, param_name)
@@ -262,7 +284,6 @@ class DeepseekV2WeightLoaderMixin:
                                 "expert_id": expert_id,
                             },
                         )
-                        break
                     else:
                         # Skip loading extra bias for GPTQ models.
                         if name.endswith(".bias") and name not in params_dict:
@@ -444,7 +465,56 @@ class DeepseekV2WeightLoaderMixin:
                 else self.model.decoder.self_attn
             )
 
-            if hasattr(self_attn.kv_b_proj, "qweight"):
+            if hasattr(self_attn.kv_b_proj, "weight_packed"):
+                # compressed-tensors pack-quantized kv_b_proj: dequantize for MLA
+                # absorption just like the AWQ branch below.
+                from compressed_tensors.compressors.pack_quantized.helpers import (
+                    unpack_from_int32,
+                )
+                from compressed_tensors.quantization import (
+                    QuantizationArgs,
+                    QuantizationStrategy,
+                    QuantizationType,
+                    dequantize,
+                )
+
+                proj = self_attn.kv_b_proj
+                scheme = proj.scheme
+                bits = 32 // scheme.pack_factor
+                n = proj.weight_packed.shape[0]
+                k = proj.weight_packed.shape[1] * (32 // bits)
+                q = unpack_from_int32(
+                    proj.weight_packed, bits, torch.Size((n, k)), packed_dim=1
+                )
+                zp = (
+                    unpack_from_int32(
+                        proj.weight_zero_point,
+                        bits,
+                        torch.Size(proj.weight_scale.shape),
+                        packed_dim=0,
+                    )
+                    if getattr(proj, "weight_zero_point", None) is not None
+                    else None
+                )
+                qargs = QuantizationArgs(
+                    num_bits=bits,
+                    type=QuantizationType.INT,
+                    symmetric=bool(getattr(scheme, "symmetric", zp is None)),
+                    strategy=QuantizationStrategy(scheme.strategy),
+                    group_size=(
+                        scheme.group_size
+                        if getattr(scheme, "group_size", -1) > 0
+                        else None
+                    ),
+                )
+                w = dequantize(
+                    q,
+                    proj.weight_scale,
+                    zp,
+                    args=qargs,
+                    dtype=proj.weight_scale.dtype,
+                )
+            elif hasattr(self_attn.kv_b_proj, "qweight"):
                 # awq compatible, dequantize the weight if supported
                 awq_dequantize_f = awq_dequantize_func()
                 if awq_dequantize_f is not None:
@@ -590,6 +660,7 @@ class DeepseekV2WeightLoaderMixin:
                 self_attn.w_vc = bind_or_assign(self_attn.w_vc, w_vc)
                 if (
                     hasattr(self_attn.kv_b_proj, "weight_scale")
+                    and not hasattr(self_attn.kv_b_proj, "weight_packed")
                     and self_attn.w_scale is None
                 ):
                     self_attn.w_scale = bind_or_assign(

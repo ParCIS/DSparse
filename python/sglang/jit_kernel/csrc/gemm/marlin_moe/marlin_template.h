@@ -929,11 +929,22 @@ __global__ void Marlin(
 
         if constexpr (has_zp && group_blocks != -1) {
           int4* sh_zp_stage = sh_zp + zp_sh_stage * pipe;
-          if (pipe % div_ceil(group_blocks, thread_k_blocks) == 0) {
-            if (zp_sh_wr_pred) {
-              cp_async4(&sh_zp_stage[zp_sh_wr], &zp_ptr[zp_gl_rd]);
+          if constexpr (group_blocks >= thread_k_blocks) {
+            if (pipe % (group_blocks / thread_k_blocks) == 0) {
+              if (zp_sh_wr_pred) {
+                cp_async4(&sh_zp_stage[zp_sh_wr], &zp_ptr[zp_gl_rd]);
+              }
+              zp_gl_rd += zp_gl_rd_delta;
             }
-            zp_gl_rd += zp_gl_rd_delta * zp_tb_groups;
+          } else {
+            // A K tile spans multiple quantization groups. Populate every
+            // group's zero-points before fetch_to_registers reads them.
+            for (int i = 0; i < zp_tb_groups; i++) {
+              if (zp_sh_wr_pred) {
+                cp_async4(&sh_zp_stage[i * zp_sh_stride + zp_sh_wr], &zp_ptr[zp_gl_rd]);
+              }
+              zp_gl_rd += zp_gl_rd_delta;
+            }
           }
         }
       }

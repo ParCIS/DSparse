@@ -784,8 +784,9 @@ class FusedMoE(torch.nn.Module):
                 weight_name=weight_name,
             )
 
+        # Slice each TP rank before materializing its transposed checkpoint data.
         loaded_weight = (
-            loaded_weight.t().contiguous()
+            loaded_weight.t()
             if (
                 method.__class__.__name__
                 in [
